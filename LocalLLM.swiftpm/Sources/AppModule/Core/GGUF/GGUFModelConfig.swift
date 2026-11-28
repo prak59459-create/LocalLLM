@@ -13,6 +13,7 @@ struct GGUFModelConfig: Codable, Equatable, Sendable {
         case phi2, gpt2, starcoder, starcoder2, stablelm, gptneox, falcon, codeshell, orion, nemotron, jais2
         case commandR = "command-r", cohere2, chatglm, glm4, lfm2, qwen35
         case qwen2moe, qwen3moe, olmoe, granitemoe
+        case qwen3vlmoe, deepseek, bailingmoe, ernie45moe = "ernie4_5-moe"
         /// Gemma 4 の MTP（先読み）用の小さなモデル。本体の隠れ状態と KV キャッシュを使う
         case gemma4Assistant = "gemma4-assistant"
     }
@@ -81,8 +82,27 @@ struct GGUFModelConfig: Codable, Equatable, Sendable {
         }
     }
 
-    /// 専門家の混合（MoE）の大きさと選び方
+    /// 専門家の混合（MoE）の大きさと選び方（llama.cpp の build_moe_ffn の引数と同じ）
     struct MoE: Codable, Equatable, Sendable {
+        /// 振り分けの値から、専門家ごとの確率を出す方法（llama.cpp の expert_gating_func）
+        enum Gating: String, Codable, Sendable {
+            /// softmax（ふつう）
+            case softmax
+            /// 専門家ごとに sigmoid（DeepSeek V3・GLM-4.5 など）
+            case sigmoid
+            /// 振り分けの値のまま選び、選んだ専門家の重みを softmax にする（gpt-oss）
+            case softmaxWeight
+            /// √softplus
+            case sqrtSoftplus
+        }
+
+        /// 専門家の FFN: act(gate · x) × (up · x)
+        enum Activation: String, Codable, Sendable {
+            case silu, gelu, relu
+            /// gpt-oss: g = min(gate, 7)、g × sigmoid(1.702 g) × (clamp(up, ±7) + 1)
+            case swigluOAI
+        }
+
         var expertCount: Int
         /// 1 トークンで使う専門家の数（モデルの既定）
         var expertsUsed: Int
@@ -96,6 +116,54 @@ struct GGUFModelConfig: Codable, Equatable, Sendable {
         var normalizeWeights: Bool
         /// 専門家の重みに掛ける倍率（0 なら掛けない）
         var weightScale: Float
+
+        // MARK: 版 5 で足したもの（無ければ既定の値）
+
+        var gating: Gating = .softmax
+        /// 専門家の組（DeepSeek V3 など）: 組ごとの上位 2 つの合計で groupsUsed 個の組を選び、その中から専門家を選ぶ（1 なら組にしない）
+        var groupCount = 1
+        var groupsUsed = 1
+        var activation: Activation = .silu
+        /// SiLU の上限（up は ±clampLimit に、silu(gate) は clampLimit までに抑える。0 なら抑えない）
+        var clampLimit: Float = 0
+        /// 重みを専門家の FFN の入力に掛ける（出力には掛けない。Llama 4）
+        var weightsBeforeFeedForward = false
+        /// 振り分けを、層の入力（注意の前の、正規化する前）から計算する（SmallThinker）
+        var routesFromLayerInput = false
+
+        init(expertCount: Int, expertsUsed: Int, expertFeedForward: Int, sharedFeedForward: Int, sharedGated: Bool,
+             normalizeWeights: Bool, weightScale: Float) {
+            self.expertCount = expertCount
+            self.expertsUsed = expertsUsed
+            self.expertFeedForward = expertFeedForward
+            self.sharedFeedForward = sharedFeedForward
+            self.sharedGated = sharedGated
+            self.normalizeWeights = normalizeWeights
+            self.weightScale = weightScale
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case expertCount, expertsUsed, expertFeedForward, sharedFeedForward, sharedGated, normalizeWeights, weightScale
+            case gating, groupCount, groupsUsed, activation, clampLimit, weightsBeforeFeedForward, routesFromLayerInput
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            expertCount = try c.decode(Int.self, forKey: .expertCount)
+            expertsUsed = try c.decode(Int.self, forKey: .expertsUsed)
+            expertFeedForward = try c.decode(Int.self, forKey: .expertFeedForward)
+            sharedFeedForward = try c.decode(Int.self, forKey: .sharedFeedForward)
+            sharedGated = try c.decode(Bool.self, forKey: .sharedGated)
+            normalizeWeights = try c.decode(Bool.self, forKey: .normalizeWeights)
+            weightScale = try c.decode(Float.self, forKey: .weightScale)
+            gating = try c.decodeIfPresent(Gating.self, forKey: .gating) ?? .softmax
+            groupCount = try c.decodeIfPresent(Int.self, forKey: .groupCount) ?? 1
+            groupsUsed = try c.decodeIfPresent(Int.self, forKey: .groupsUsed) ?? 1
+            activation = try c.decodeIfPresent(Activation.self, forKey: .activation) ?? .silu
+            clampLimit = try c.decodeIfPresent(Float.self, forKey: .clampLimit) ?? 0
+            weightsBeforeFeedForward = try c.decodeIfPresent(Bool.self, forKey: .weightsBeforeFeedForward) ?? false
+            routesFromLayerInput = try c.decodeIfPresent(Bool.self, forKey: .routesFromLayerInput) ?? false
+        }
     }
 
     /// Gated DeltaNet の大きさ（Qwen3.5）。キー・バリューのヘッドごとに、キーの大きさ × バリューの大きさの状態を持つ
@@ -218,6 +286,9 @@ struct GGUFModelConfig: Codable, Equatable, Sendable {
 
     var kvSize: Int { kvHeadCount * headSize }
     var querySize: Int { headCount * headSize }
+
+    /// 注意の出力のバイアスがファイルにあっても使わない（ERNIE 4.5。llama.cpp も使わない）
+    var dropsAttentionOutputBias: Bool { family == .ernie45 || family == .ernie45moe }
 
     /// 層ごとの形
     var layers: [Layer] {

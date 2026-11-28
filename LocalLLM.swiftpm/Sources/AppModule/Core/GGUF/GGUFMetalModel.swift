@@ -106,6 +106,51 @@ final class GGUFMetalModel: GGUFEvaluator {
         var convolutionKernel: Int?
         /// Gated DeltaNet の層（Qwen3.5）の重み（query は q・k・v をまとめた射影、output は出力の射影）
         var delta: DeltaWeights?
+        /// 専門家の混合（MoE）の層の重み（このとき gate・up・down は使わない）
+        var experts: Experts?
+    }
+
+    /// 専門家の重み（gate・up・down のどれか。GPU から読む面）
+    private struct ExpertMatrix {
+        /// 0 = Float32、8 = 8 ビット（行ごとの倍率 scales）、4・5 = 4・5 ビットの組（倍率と下限 params、5 ビット目 high）
+        var format: Int
+        var data: Binding
+        var params: Binding?
+        var high: Binding?
+        var scales: Binding?
+    }
+
+    /// 専門家の混合（MoE）の層の重み（vectors の中の位置は Float の個数）
+    private struct Experts {
+        /// 振り分け [専門家][d]（Float32）と、そのバイアス・選ぶときだけ足すバイアス
+        var router: Weights
+        var routerBias: Int?
+        var selectionBias: Int?
+        var gate: ExpertMatrix
+        var up: ExpertMatrix
+        var down: ExpertMatrix
+        /// gate・up の、専門家 1 つの行の数と、up の行のずれ（まとめてあれば 2ff と ff）
+        var expertRows: Int
+        var upOffset: Int
+        /// 専門家ごとのバイアス（gpt-oss）
+        var gateBias: Binding?
+        var upBias: Binding?
+        var downBias: Binding?
+        /// 共通の専門家と、そのゲート（sigmoid(w · x)）
+        var sharedGate: Weights?
+        var sharedUp: Weights?
+        var sharedDown: Weights?
+        var sharedRouter: Int?
+    }
+
+    /// 専門家の混合の作業用（1 回のまとまりのトークン数 × 使う専門家の数ぶん）
+    private struct ExpertWork {
+        /// 振り分けの値 [トークン][専門家]・選んだ専門家と重み [トークン][used]・専門家ごとに集めたもの（moe_plan）
+        let logits: MTLBuffer, ids: MTLBuffer, weights: MTLBuffer, plan: MTLBuffer
+        /// 専門家の gate・up の出力 [トークン × used][ff] と、down の出力 [トークン × used][d]
+        let hidden: MTLBuffer, outputs: MTLBuffer
+        /// 1 トークンで使う専門家の数
+        let used: Int
     }
 
     /// Gated DeltaNet の層の、注意の代わりの部分の重み（vectors の中の位置は Float の個数）
@@ -238,8 +283,13 @@ final class GGUFMetalModel: GGUFEvaluator {
         guard let queue = device.makeCommandQueue() else { throw GGUFMetalError.unavailable("command queue") }
         let config = store.config
         let shapes = config.layers
-        // 専門家の混合（MoE）は、まだ GPU では計算しない
-        if config.moe != nil { throw GGUFMetalError.unavailable("mixture of experts") }
+        // 専門家の混合（MoE）: 振り分けは threadgroup 1 つで計算するので、専門家・組の数に上限がある
+        if let moe = config.moe {
+            guard moe.expertCount <= GGUFMetalSource.moeMaxExperts, moe.groupCount <= GGUFMetalSource.moeMaxGroups,
+                  config.embeddingSize % 16 == 0, shapes.allSatisfy({ !$0.moe || $0.feedForwardSize % 16 == 0 }) else {
+                throw GGUFMetalError.unavailable("mixture of experts (\(moe.expertCount) experts)")
+            }
+        }
         // Gated DeltaNet（Qwen3.5）: キーのヘッドの大きさは 8〜256 の 2 のべき乗、畳み込みの長さは 9 まで
         if let delta = config.deltaNet {
             guard GGUFMetalSource.deltaRecurrence(keyHeadSize: delta.keyHeadSize) != nil, delta.convolutionLength >= 1,
@@ -267,7 +317,8 @@ final class GGUFMetalModel: GGUFEvaluator {
 
         let capacity = Self.batchCapacity(config: config)
         batchCapacity = capacity
-        let d = config.embeddingSize, ff = config.maxFeedForwardSize, q = config.maxQuerySize
+        // 共通の専門家の FFN は、層の FFN（専門家 1 つ）より大きいことがある
+        let d = config.embeddingSize, ff = max(config.maxFeedForwardSize, config.moe?.sharedFeedForward ?? 0), q = config.maxQuerySize
         let perLayerTotal = config.perLayerInputSize * config.layerCount
         hidden = try Self.floats(device, capacity * d)
         normed = try Self.floats(device, capacity * d)
@@ -296,7 +347,40 @@ final class GGUFMetalModel: GGUFEvaluator {
         try makePipelines()
         try bindWeights()
         try makeDeltaNet(capacity: capacity)
+        try makeExpertWork()
         try allocateCache(min(self.maxContext, Self.initialCache))
+    }
+
+    /// 1 トークンで使う専門家の数を、モデルの既定から変える（MoE だけ。nil なら既定）。
+    /// 少なくすると速くなるが、答えの質は下がる
+    var expertsUsedOverride: Int? {
+        didSet { try? makeExpertWork() }
+    }
+
+    private var expertWork: ExpertWork?
+
+    /// 1 トークンで使う専門家の数（振り分けの計算の上限まで）
+    private var expertsUsed: Int {
+        guard let moe = config.moe else { return 0 }
+        let wanted = max(1, expertsUsedOverride ?? moe.expertsUsed)
+        return min(moe.expertCount, GGUFMetalSource.moeMaxUsed, wanted)
+    }
+
+    /// 専門家の混合の作業用のメモリを用意する（使う専門家の数が変わったら作り直す）
+    private func makeExpertWork() throws {
+        guard let moe = config.moe else { return }
+        let used = expertsUsed, capacity = batchCapacity
+        if expertWork?.used == used { return }
+        var ff = 0
+        for shape in shapes where shape.moe { ff = max(ff, shape.feedForwardSize) }
+        let entries: Int = capacity * used
+        let logits = try Self.floats(device, capacity * moe.expertCount)
+        let ids = try Self.floats(device, entries)
+        let weights = try Self.floats(device, entries)
+        let plan = try Self.floats(device, 1 + 3 * moe.expertCount + entries)
+        let hidden = try Self.floats(device, entries * ff)
+        let outputs = try Self.floats(device, entries * config.embeddingSize)
+        expertWork = ExpertWork(logits: logits, ids: ids, weights: weights, plan: plan, hidden: hidden, outputs: outputs, used: used)
     }
 
     /// Gated DeltaNet（Qwen3.5）の状態と作業用のメモリを用意する
@@ -367,14 +451,21 @@ final class GGUFMetalModel: GGUFEvaluator {
     /// 命令列は何層かずつに分けて GPU に渡すので、1 つの命令列はこの数のトークンの 1/4 ほど（Gemma 4 E2B の 32 トークンで 16 GFLOP 弱）。
     /// 行列の掛け算は 8 トークンずつなので、8 の倍数にする（前は 4 の倍数で、E2B は 12 トークン = 8 + 半端の 4 だった）
     private static func batchCapacity(config: GGUFModelConfig) -> Int {
-        let d = Double(config.embeddingSize)
-        let perToken = config.layers.reduce(0.0) { total, shape in
-            let q = Double(shape.querySize), kv = Double(shape.kvSize), ff = Double(shape.feedForwardSize)
-            return total + d * (q + 2 * kv) + q * d + 3 * d * ff
-        }
+        let perToken = config.layers.reduce(0.0) { total, shape in total + layerMultiplies(shape, config: config) }
         let fitting = Int(64e9 / max(perToken, 1))
         let rounded = fitting >= 8 ? fitting / 8 * 8 : fitting / 4 * 4
         return max(4, min(GGUFModel.maxBatch, rounded))
+    }
+
+    /// 1 トークン・1 層の掛け算の数（MoE の層は、使う専門家と共通の専門家の分）
+    private static func layerMultiplies(_ shape: GGUFModelConfig.Layer, config: GGUFModelConfig) -> Double {
+        let d = Double(config.embeddingSize)
+        let q = Double(shape.querySize), kv = Double(shape.kvSize)
+        var feedForward = Double(shape.feedForwardSize)
+        if shape.moe, let moe = config.moe {
+            feedForward = feedForward * Double(moe.expertsUsed) + Double(moe.sharedFeedForward)
+        }
+        return d * (q + 2 * kv) + q * d + 3 * d * feedForward
     }
 
     // MARK: - 用意
@@ -436,7 +527,13 @@ final class GGUFMetalModel: GGUFEvaluator {
 
     private func bindLayer(_ index: Int) throws -> Layer {
         let source = try GGUFLayerWeights.load(index, store: store, config: config)
-        var matrices: [GGUFMatrix] = [source.query, source.output, source.up, source.down]
+        // 専門家の重みは、選んだものしか読まないので、先に読んでおく範囲に入れない
+        var matrices: [GGUFMatrix] = [source.query, source.output]
+        if let moe = source.moe {
+            matrices += [moe.router] + [moe.sharedGate, moe.sharedUp, moe.sharedDown].compactMap { $0 }
+        } else {
+            matrices += [source.up, source.down]
+        }
         matrices += [source.key, source.value, source.gate, source.inputGate, source.projection].compactMap { $0 }
         if let delta = source.delta { matrices += [delta.outputGate, delta.beta, delta.alpha] }
         layerSpans.append(Self.spans(matrices.flatMap(\.regions)))
@@ -448,9 +545,14 @@ final class GGUFMetalModel: GGUFEvaluator {
         if source.queryNormPerHead { queryNorm?.heads = shape.headCount }
         var keyNorm = source.keyNorm.map { norm($0, bias: nil, count: kNormCount) }
         if source.keyNormPerHead { keyNorm?.heads = shape.kvHeadCount }
+        let query = try weights(source.query, bias: source.queryBias)
+        let experts = try source.moe.map { try expertWeights($0, feedForward: shape.feedForwardSize) }
+        // MoE の層の up・down（専門家の行列）は使わないので、GPU 用にしない（q の重みを入れておく）
+        let up = experts == nil ? try weights(source.up, bias: source.upBias) : query
+        let down = experts == nil ? try weights(source.down, bias: source.downBias) : query
         return Layer(
             attentionNorm: config.hasPreNorms ? norm(source.attentionNorm, bias: source.attentionNormBias, count: d) : nil,
-            query: try weights(source.query, bias: source.queryBias),
+            query: query,
             key: try source.key.map { try weights($0, bias: source.keyBias) },
             value: try source.value.map { try weights($0, bias: source.valueBias) },
             output: try weights(source.output, bias: source.outputBias),
@@ -459,15 +561,75 @@ final class GGUFMetalModel: GGUFEvaluator {
             feedForwardNorm: source.feedForwardNorm == nil && !config.hasPreNorms ? nil
                 : norm(source.feedForwardNorm, bias: source.feedForwardNormBias, count: d),
             gate: try source.gate.map { try weights($0, bias: source.gateBias) },
-            up: try weights(source.up, bias: source.upBias),
-            down: try weights(source.down, bias: source.downBias),
+            up: up,
+            down: down,
             postFeedForwardNorm: source.postFeedForwardNorm.map { norm($0, bias: nil, count: d) },
             inputGate: try source.inputGate.map { try weights($0, bias: nil) },
             projection: try source.projection.map { try weights($0, bias: nil) },
             perLayerPostNorm: source.perLayerPostNorm.map { norm($0, bias: nil, count: d) },
             outputScale: source.outputScale,
             convolutionKernel: shape.deltaNet ? nil : source.convolutionKernel.map { pooled($0, d * config.convolutionLength) },
-            delta: try deltaWeights(source))
+            delta: try deltaWeights(source),
+            experts: experts)
+    }
+
+    /// 専門家の混合の層の重みを GPU から読めるようにする
+    private func expertWeights(_ source: GGUFMoEWeights, feedForward ff: Int) throws -> Experts {
+        guard let sizes = config.moe else { throw GGUFMetalError.unavailable("mixture of experts") }
+        let count = sizes.expertCount, d = config.embeddingSize
+        let gate = try expertMatrix(source.gate)
+        let up = source.mergedGateUp ? gate : try expertMatrix(source.up)
+        guard gate.format == up.format else { throw GGUFMetalError.unavailable("expert gate / up formats") }
+        let router = try weights(source.router, bias: nil)
+        let down = try expertMatrix(source.down)
+        let upOffset: Int = source.mergedGateUp ? ff : 0
+        var experts = Experts(router: router, gate: gate, up: up, down: down, expertRows: source.expertRows(feedForward: ff),
+                              upOffset: upOffset)
+        if let bias = source.routerBias { experts.routerBias = pooled(bias, count) }
+        if let bias = source.selectionBias { experts.selectionBias = pooled(bias, count) }
+        experts.gateBias = try source.gateBias.map { try mappedFloats($0, count * ff) }
+        experts.upBias = try source.upBias.map { try mappedFloats($0, count * ff) }
+        experts.downBias = try source.downBias.map { try mappedFloats($0, count * d) }
+        if sizes.sharedFeedForward > 0, let sharedGate = source.sharedGate, let sharedUp = source.sharedUp,
+           let sharedDown = source.sharedDown {
+            experts.sharedGate = try weights(sharedGate, bias: nil)
+            experts.sharedUp = try weights(sharedUp, bias: nil)
+            experts.sharedDown = try weights(sharedDown, bias: nil)
+            experts.sharedRouter = source.sharedRouter.map { pooled($0, d) }
+        }
+        return experts
+    }
+
+    /// 専門家の gate・up・down の行列（16 個ずつ読むので、列は 16 の倍数）
+    private func expertMatrix(_ matrix: GGUFMatrix) throws -> ExpertMatrix {
+        guard matrix.columns % 16 == 0 else { throw GGUFMetalError.unavailable("expert width \(matrix.columns)") }
+        switch matrix.storage {
+        case .q4Groups, .q5Groups:
+            let grouped = try groupedWeights(matrix, bias: nil)
+            guard let params = grouped.params else { throw GGUFMetalError.unavailable("expert group matrix") }
+            let high: Binding? = grouped.high.map { (buffer: $0.buffer, offset: $0.offset) }
+            return ExpertMatrix(format: grouped.groupBits, data: (buffer: grouped.buffer, offset: grouped.offset),
+                                params: (buffer: params.buffer, offset: params.offset), high: high, scales: nil)
+        case .int8Rows:
+            guard let scales = matrix.scales else { throw GGUFMetalError.unavailable("expert row scales") }
+            let data = try mapped(matrix.data, bytes: matrix.rows * matrix.columns)
+            // 16 個ずつ（uint4）読むので、行の先頭は 16 バイトの境目に
+            guard data.1 % 16 == 0 else { throw GGUFMetalError.unavailable("expert matrix alignment") }
+            return ExpertMatrix(format: 8, data: (buffer: data.0, offset: data.1), params: nil, high: nil,
+                                scales: try mappedFloats(scales, matrix.rows))
+        case .float32:
+            let data = try mapped(matrix.data, bytes: matrix.rows * matrix.columns * MemoryLayout<Float>.size)
+            return ExpertMatrix(format: 0, data: (buffer: data.0, offset: data.1), params: nil, high: nil, scales: nil)
+        case .raw:
+            throw GGUFMetalError.unavailable("raw expert matrix")
+        }
+    }
+
+    /// 保存ファイルの Float の並びを、コピーせずに GPU から読めるようにする
+    private func mappedFloats(_ pointer: UnsafePointer<Float>, _ count: Int) throws -> Binding {
+        let window = try mapped(UnsafeRawPointer(pointer), bytes: count * MemoryLayout<Float>.size)
+        guard window.1 % 4 == 0 else { throw GGUFMetalError.unavailable("vector alignment") }
+        return (buffer: window.0, offset: window.1)
     }
 
     /// Gated DeltaNet の層の重み（ほかの層は nil）
@@ -1285,6 +1447,10 @@ final class GGUFMetalModel: GGUFEvaluator {
         let d = config.embeddingSize
         try commands.begin("attention")
         var encoder = commands.encoder
+        // SmallThinker: 専門家の振り分けは、層の入力（正規化する前）から
+        if let experts = layer.experts, let sizes = config.moe, sizes.routesFromLayerInput, let work = expertWork {
+            linear(encoder, experts.router, input: hidden, inStride: d, count: n, output: work.logits, outStride: sizes.expertCount)
+        }
         // 注意の入力
         var attentionInput = hidden
         if let norm = layer.attentionNorm {
@@ -1499,6 +1665,10 @@ final class GGUFMetalModel: GGUFEvaluator {
 
     private func encodeFeedForward(_ encoder: MTLComputeCommandEncoder, layer index: Int, input: MTLBuffer, count n: Int) {
         let layer = layers[index]
+        if let experts = layer.experts {
+            encodeExperts(encoder, experts, layer: index, input: input, count: n)
+            return
+        }
         let d = config.embeddingSize, ff = shapes[index].feedForwardSize
         if let gate = layer.gate, n == 1, canFuseGateUp(gate, layer.up) {
             gateUp(encoder, gate: gate, up: layer.up, input: input, output: gateBuffer)
@@ -1514,6 +1684,122 @@ final class GGUFMetalModel: GGUFEvaluator {
             activate(encoder, upBuffer, up: nil, activation: config.activation, count: n * ff)
             linear(encoder, layer.down, input: upBuffer, inStride: ff, count: n, output: feedForwardOut, outStride: d)
         }
+    }
+
+    // MARK: - 専門家の混合（MoE）
+
+    /// 専門家の混合の FFN（feedForwardOut に書く）: 共通の専門家 → 振り分け → 専門家ごとに集める → gate・up → down → 重み付きで足す。
+    /// 選んだ専門家は GPU の中だけで使う（CPU に戻さないので、命令列を途中で止めない）
+    private func encodeExperts(_ encoder: MTLComputeCommandEncoder, _ experts: Experts, layer index: Int, input: MTLBuffer, count n: Int) {
+        guard let sizes = config.moe, let work = expertWork else { return }
+        let d = config.embeddingSize, ff = shapes[index].feedForwardSize, count = sizes.expertCount, used = work.used
+        let shared = encodeSharedExpert(encoder, experts, input: input, count: n)
+        // SmallThinker は、振り分けを層の入力から先に計算してある
+        if !sizes.routesFromLayerInput {
+            linear(encoder, experts.router, input: input, inStride: d, count: n, output: work.logits, outStride: count)
+        }
+        run(.moeRoute, encoder, [(work.logits, 0), vector(experts.routerBias), vector(experts.selectionBias), (work.ids, 0),
+                                 (work.weights, 0)], routeArguments(experts, sizes: sizes, used: used), groups: n, threads: 256)
+        var plan = GGUFMetalArgs()
+        plan.rows = UInt32(count)
+        plan.count = UInt32(n * used)
+        run(.moePlan, encoder, [(work.ids, 0), (work.plan, 0)], plan, groups: 1, threads: 256)
+        // 使う専門家は多くてもトークン数 × used 個（それより後ろの threadgroup は何もしない）
+        let active = min(count, n * used)
+        let rowsPerGroup = GGUFMetalSource.moeRows * GGUFMetalSource.simdGroups, threads = 32 * GGUFMetalSource.simdGroups
+        var gateUp = GGUFMetalArgs()
+        gateUp.rows = UInt32(ff)
+        gateUp.columns = UInt32(d)
+        gateUp.size = UInt32(used)
+        gateUp.kvHeads = UInt32(count)
+        gateUp.total = UInt32(experts.expertRows)
+        gateUp.start = UInt32(experts.upOffset)
+        gateUp.inStride = UInt32(d)
+        gateUp.epsilon = sizes.clampLimit
+        gateUp.flags = Self.expertFlags(sizes)
+        if experts.gateBias != nil { gateUp.flags |= 128 }
+        if experts.upBias != nil { gateUp.flags |= 256 }
+        var gateUpBindings = expertBindings(experts.gate) + expertBindings(experts.up)
+        gateUpBindings += [(input, 0), (work.hidden, 0), (work.plan, 0), (work.weights, 0), experts.gateBias ?? vector(nil),
+                           experts.upBias ?? vector(nil)]
+        run(Kernel.moeGateUp(format: experts.gate.format), encoder, gateUpBindings, gateUp,
+            groups: (ff + rowsPerGroup - 1) / rowsPerGroup, height: active, threads: threads)
+        var down = GGUFMetalArgs()
+        down.rows = UInt32(d)
+        down.columns = UInt32(ff)
+        down.kvHeads = UInt32(count)
+        if experts.downBias != nil { down.flags |= 512 }
+        var downBindings = expertBindings(experts.down)
+        downBindings += [(work.hidden, 0), (work.outputs, 0), (work.plan, 0), experts.downBias ?? vector(nil)]
+        run(Kernel.moeDown(format: experts.down.format), encoder, downBindings, down,
+            groups: (d + rowsPerGroup - 1) / rowsPerGroup, height: active, threads: threads)
+        var combine = GGUFMetalArgs()
+        combine.count = UInt32(n)
+        combine.size = UInt32(used)
+        combine.columns = UInt32(d)
+        if sizes.weightsBeforeFeedForward { combine.flags |= 64 }
+        if shared { combine.flags |= 1024 }
+        run(.moeCombine, encoder, [(work.outputs, 0), (work.weights, 0), (feedForwardOut, 0)], combine, width: d, height: n)
+    }
+
+    /// 振り分けの計算の値（moe_route）
+    private func routeArguments(_ experts: Experts, sizes: GGUFModelConfig.MoE, used: Int) -> GGUFMetalArgs {
+        var route = GGUFMetalArgs()
+        route.rows = UInt32(sizes.expertCount)
+        route.size = UInt32(used)
+        switch sizes.gating {
+        case .softmax: route.heads = 0
+        case .sigmoid: route.heads = 1
+        case .softmaxWeight: route.heads = 2
+        case .sqrtSoftplus: route.heads = 3
+        }
+        route.kvHeads = UInt32(sizes.groupCount)
+        route.pairs = UInt32(sizes.groupsUsed)
+        route.scale = sizes.weightScale
+        if experts.routerBias != nil { route.flags |= 1 }
+        if experts.selectionBias != nil { route.flags |= 2 }
+        if sizes.normalizeWeights { route.flags |= 4 }
+        return route
+    }
+
+    /// 専門家の FFN の活性化と、重みを入力に掛けるかの印（moe_gate_up の flags）
+    private static func expertFlags(_ sizes: GGUFModelConfig.MoE) -> UInt32 {
+        var flags: UInt32 = 0
+        switch sizes.activation {
+        case .gelu: flags |= 8
+        case .relu: flags |= 16
+        case .swigluOAI: flags |= 32
+        case .silu: break
+        }
+        if sizes.weightsBeforeFeedForward { flags |= 64 }
+        return flags
+    }
+
+    /// 専門家の行列の 4 つの面（使わない面にも、何かのメモリを入れておく）
+    private func expertBindings(_ matrix: ExpertMatrix) -> [Binding] {
+        let none = vector(nil)
+        return [matrix.data, matrix.params ?? none, matrix.high ?? none, matrix.scales ?? none]
+    }
+
+    /// 共通の専門家（いつも使う）を feedForwardOut に書く（無ければ何もせず false）。ゲートがあれば sigmoid(w · x) を掛ける
+    private func encodeSharedExpert(_ encoder: MTLComputeCommandEncoder, _ experts: Experts, input: MTLBuffer, count n: Int) -> Bool {
+        guard let sizes = config.moe, let gate = experts.sharedGate, let up = experts.sharedUp, let down = experts.sharedDown else {
+            return false
+        }
+        let d = config.embeddingSize, size = up.rows
+        linear(encoder, up, input: input, inStride: d, count: n, output: upBuffer, outStride: size)
+        linear(encoder, gate, input: input, inStride: d, count: n, output: gateBuffer, outStride: size)
+        let activation: GGUFModelConfig.Activation = sizes.activation == .gelu ? .gelu : .silu
+        activate(encoder, gateBuffer, up: upBuffer, activation: activation, count: n * size)
+        linear(encoder, down, input: gateBuffer, inStride: size, count: n, output: feedForwardOut, outStride: d)
+        if let router = experts.sharedRouter {
+            var arguments = GGUFMetalArgs()
+            arguments.columns = UInt32(d)
+            arguments.inStride = UInt32(d)
+            run(.moeSharedGate, encoder, [(input, 0), vector(router), (feedForwardOut, 0)], arguments, groups: n,
+                threads: Self.rowThreads(d))
+        }
+        return true
     }
 
     /// 層ごとの入力の用意（Gemma 4）: 埋め込みからの射影 × 1/√d → 層ごとに正規化 → 表を足して × 1/√2

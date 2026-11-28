@@ -86,6 +86,21 @@ SPECS = {
     "llama-linear": dict(arch="llama", rope_scaling=("linear", 2.0, None)),
 }
 
+# あとから足した専門家の混合（MoE）の構造（前の構造の乱数の種とトークンを変えないよう、SPECIAL のあとに並べる）
+#   moe: experts・used・ff（専門家の FFN）・shared（共通の専門家の FFN）・shared_gate・dense_sized（専門家の大きさが
+#        feed_forward_length）・dense_lead（先頭のふつうの FFN の層の数）・probs_b（選ぶときのバイアス）・router_bias・
+#        merged（gate と up をまとめた重み）・expert_bias（専門家ごとのバイアス）
+MOE_SPECS = {
+    "llama-moe": dict(arch="llama", moe=dict(experts=4, used=2, dense_sized=True)),
+    "qwen3vlmoe": dict(qk_norm="head", meta={"rope.dimension_sections": [2, 1, 1, 0]}, moe=dict(experts=4, used=2, ff=16)),
+    "deepseek": dict(output=True, meta={"leading_dense_block_count": 1, "expert_shared_count": 1, "expert_weights_scale": 1.5},
+                     moe=dict(experts=4, used=2, ff=16, shared=16, dense_lead=1, shared_key=False)),
+    "bailingmoe": dict(output=True, meta={"expert_shared_count": 2, "expert_weights_norm": True, "expert_weights_scale": 1.2},
+                       moe=dict(experts=4, used=2, ff=16, shared=32, shared_key=False)),
+    "ernie4_5-moe": dict(o_bias=True, meta={"interleave_moe_layer_step": 1, "leading_dense_block_count": 1},
+                         moe=dict(experts=4, used=2, ff=16, shared=24, dense_lead=1, probs_b=True)),
+}
+
 
 # 専門家の FFN の大きさが feed_forward_length のもの
 DENSE_SIZED_EXPERTS = ("granitemoe", "olmoe")
@@ -147,12 +162,13 @@ def build(name, spec, path, seed):
             w.add_uint32(f"{arch}.rope.scaling.original_context_length", original)
     w.add_file_type(0)
     moe = spec.get("moe")
+    dense_sized = moe is not None and (arch in DENSE_SIZED_EXPERTS or moe.get("dense_sized"))
     if moe:
         w.add_uint32(f"{arch}.expert_count", moe["experts"])
         w.add_uint32(f"{arch}.expert_used_count", moe["used"])
-        if arch not in DENSE_SIZED_EXPERTS:
+        if not dense_sized:
             w.add_uint32(f"{arch}.expert_feed_forward_length", moe["ff"])
-        if moe.get("shared"):
+        if moe.get("shared") and moe.get("shared_key", True):
             w.add_uint32(f"{arch}.expert_shared_feed_forward_length", moe["shared"])
     for key, value in spec["meta"].items():
         full = f"{arch}.{key}"
@@ -220,12 +236,23 @@ def build(name, spec, path, seed):
             w.add_tensor(p + spec["ffn_norm_name"] + ".weight", norm(DIM))
             if spec["norm_bias"]:
                 w.add_tensor(p + spec["ffn_norm_name"] + ".bias", bias(DIM))
-        if moe:
-            e, f = moe["experts"], (ff if arch in DENSE_SIZED_EXPERTS else moe["ff"])
+        if moe and i >= moe.get("dense_lead", 0):
+            e, f = moe["experts"], (ff if dense_sized else moe["ff"])
             w.add_tensor(p + "ffn_gate_inp.weight", mat(e, DIM))
-            w.add_tensor(p + "ffn_gate_exps.weight", np.stack([mat(f, DIM) for _ in range(e)]))
-            w.add_tensor(p + "ffn_up_exps.weight", np.stack([mat(f, DIM) for _ in range(e)]))
+            if moe.get("router_bias"):
+                w.add_tensor(p + "ffn_gate_inp.bias", bias(e))
+            if moe.get("probs_b"):
+                w.add_tensor(p + "exp_probs_b.bias", (0.3 * rng.standard_normal(e)).astype(np.float32))
+            if moe.get("merged"):
+                w.add_tensor(p + "ffn_gate_up_exps.weight", np.stack([np.concatenate([mat(f, DIM), mat(f, DIM)]) for _ in range(e)]))
+            else:
+                w.add_tensor(p + "ffn_gate_exps.weight", np.stack([mat(f, DIM) for _ in range(e)]))
+                w.add_tensor(p + "ffn_up_exps.weight", np.stack([mat(f, DIM) for _ in range(e)]))
             w.add_tensor(p + "ffn_down_exps.weight", np.stack([mat(DIM, f) for _ in range(e)]))
+            if moe.get("expert_bias"):
+                w.add_tensor(p + "ffn_gate_exps.bias", (0.1 * rng.standard_normal((e, f))).astype(np.float32))
+                w.add_tensor(p + "ffn_up_exps.bias", (0.1 * rng.standard_normal((e, f))).astype(np.float32))
+                w.add_tensor(p + "ffn_down_exps.bias", (0.1 * rng.standard_normal((e, DIM))).astype(np.float32))
             if moe.get("shared"):
                 sf = moe["shared"]
                 w.add_tensor(p + "ffn_gate_shexp.weight", mat(sf, DIM))
@@ -462,15 +489,20 @@ def reference_or_error(path, tokens):
     try:
         return reference_logits(path, tokens, CONTEXT), None
     except Exception:  # noqa: BLE001
-        code = ("import llama_cpp,sys; llama_cpp.Llama(sys.argv[1], n_ctx=64, verbose=True)")
-        result = subprocess.run([sys.executable, "-c", code, path], capture_output=True)
+        tool = os.environ.get("LLAMA_DUMP_LOGITS")
+        if tool:
+            result = subprocess.run([tool, path, str(CONTEXT)] + [str(t) for t in tokens], capture_output=True,
+                                    env={**os.environ, "DUMP_VERBOSE": "1"})
+        else:
+            code = ("import llama_cpp,sys; llama_cpp.Llama(sys.argv[1], n_ctx=64, verbose=True)")
+            result = subprocess.run([sys.executable, "-c", code, path], capture_output=True)
         log = result.stderr.decode("utf-8", "replace")
-        lines = [line for line in log.splitlines() if "error loading" in line or "missing" in line]
+        lines = [line for line in log.splitlines() if "error" in line or "missing" in line or "failed" in line]
         return None, "\n".join(lines[-6:])
 
 
 def main():
-    every = list(SPECS) + list(SPECIAL)
+    every = list(SPECS) + list(SPECIAL) + list(MOE_SPECS)
     names = sys.argv[1:] or every
     rng = np.random.default_rng(7)
     failed = []
@@ -482,7 +514,7 @@ def main():
         if name in SPECIAL:
             SPECIAL[name](path, seed=2000 + index)
         else:
-            build(name, SPECS[name], path, seed=2000 + index)
+            build(name, {**SPECS, **MOE_SPECS}[name], path, seed=2000 + index)
         logits, error = reference_or_error(path, tokens)
         if logits is None:
             failed.append(name)

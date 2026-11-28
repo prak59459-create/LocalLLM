@@ -31,6 +31,7 @@ enum GGUFModelFactory {
         if useGPU && memory.allowsGPU {
             do {
                 let model = try GGUFMetalModel(store: store, maxContext: context)
+                if memory.expertsUsed > 0 { model.expertsUsedOverride = memory.expertsUsed }
                 // 毎回読む重みが空いているメモリの 8 割を超えるなら（RAM に入りきらず、OS が捨てては読み直すことになる）、
                 // 計算のたびに、これから使う重みを先に読んでおくよう OS に頼む
                 if let availableBytes, availableBytes > 0 {
@@ -72,7 +73,10 @@ enum GGUFModelFactory {
             model.truncate(to: 0)
             return
         }
-        try verify(model, against: try GGUFModel(store: store, maxContext: 16))
+        let reference = try GGUFModel(store: store, maxContext: 16)
+        // 専門家の数を変えているなら、CPU も同じ数で
+        reference.expertsUsedOverride = model.expertsUsedOverride
+        try verify(model, against: reference)
         lock.lock()
         verified.insert(key)
         lock.unlock()

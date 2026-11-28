@@ -47,6 +47,8 @@ final class GGUFModel: GGUFEvaluator {
     private let scores = GGUFBuffer(), perLayerInputs = GGUFBuffer(), perLayerTokens = GGUFBuffer(), perLayerWork = GGUFBuffer()
     private let angles = GGUFBuffer()
     private let routerBuffer = GGUFBuffer(), gathered = GGUFBuffer(), expertOut = GGUFBuffer()
+    /// 層の入力から先に計算しておく振り分けの値（SmallThinker）
+    private let earlyRouter = GGUFBuffer()
 
     /// 1 トークンで使う専門家の数を、モデルの既定から変える（MoE だけ。nil なら既定）。
     /// 少なくすると速く・メモリの読み込みも減るが、答えの質は下がる
@@ -289,6 +291,10 @@ final class GGUFModel: GGUFEvaluator {
     private func runLayer(_ index: Int, x: Out, start: Int, count n: Int, perLayerInputs: In?) {
         let layer = layers[index]
         let d = config.embeddingSize
+        // SmallThinker: 専門家の振り分けは、層の入力（正規化する前）から
+        if let moe = layer.moe, let sizes = config.moe, sizes.routesFromLayerInput {
+            linear(moe.router, bias: nil, input: x, count: n, output: earlyRouter.reserve(n * sizes.expertCount))
+        }
         // 注意
         var attentionInput = In(x)
         if config.hasPreNorms {
@@ -556,53 +562,71 @@ final class GGUFModel: GGUFEvaluator {
 
     // MARK: - 専門家の混合（MoE）
 
-    /// 振り分けの softmax から上位 k 個の専門家を選び、その専門家の FFN の出力を重み付きで足す（llama.cpp の build_moe_ffn）。
-    /// 専門家ごとに、その専門家を選んだトークンをまとめて計算する
+    /// 振り分けから専門家を選び（GGUFExperts.choose）、その専門家の FFN の出力を重み付きで足す（llama.cpp の build_moe_ffn）。
+    /// 専門家ごとに、その専門家を選んだトークンをまとめて計算する。routerLogits があれば、振り分けはそれを使う（SmallThinker）
     private func mixtureOfExperts(_ index: Int, weights moe: GGUFMoEWeights, sizes: GGUFModelConfig.MoE,
                                   input: In, count n: Int, into out: Out) {
-        let d = config.embeddingSize, ff = shapes[index].feedForwardSize, experts = sizes.expertCount
+        let d = config.embeddingSize, experts = sizes.expertCount
         let used = max(1, min(experts, expertsUsedOverride ?? sizes.expertsUsed))
         let router = routerBuffer.reserve(n * experts)
-        linear(moe.router, bias: nil, input: input, count: n, output: router)
-        // トークンごとに選んだ専門家と重み
-        var chosen = [[(expert: Int, weight: Float)]](repeating: [], count: n)
-        for token in 0..<n {
-            let row = router + token * experts
-            GGUFKernels.softmax(row, count: experts)
-            var top = (0..<experts).map { ($0, row[$0]) }.sorted { $0.1 > $1.1 }.prefix(used).map { (expert: $0.0, weight: $0.1) }
-            if sizes.normalizeWeights {
-                let sum = max(top.reduce(0) { $0 + $1.weight }, 6.103515625e-5)
-                top = top.map { (expert: $0.expert, weight: $0.weight / sum) }
-            }
-            if sizes.weightScale != 0 && sizes.weightScale != 1 {
-                top = top.map { (expert: $0.expert, weight: $0.weight * sizes.weightScale) }
-            }
-            chosen[token] = top
+        if sizes.routesFromLayerInput {
+            router.update(from: earlyRouter.pointer, count: n * experts)
+        } else {
+            linear(moe.router, bias: nil, input: input, count: n, output: router)
         }
-        // 専門家ごとに、選んだトークンを集める
-        var members = [[(token: Int, weight: Float)]](repeating: [], count: experts)
-        for (token, list) in chosen.enumerated() {
-            for item in list { members[item.expert].append((token, item.weight)) }
+        // 専門家ごとに、選んだトークンと重みを集める
+        var members = [[GGUFExperts.Choice]](repeating: [], count: experts)
+        for token in 0..<n {
+            let chosen = GGUFExperts.choose(router + token * experts, sizes: sizes, used: used, routerBias: moe.routerBias,
+                                            selectionBias: moe.selectionBias)
+            for item in chosen { members[item.expert].append(GGUFExperts.Choice(expert: token, weight: item.weight)) }
         }
         MiniVector.fillZero(out, n * d)
         for expert in 0..<experts where !members[expert].isEmpty {
-            let group = members[expert], m = group.count
-            let rows = gathered.reserve(m * d)
-            for (slot, member) in group.enumerated() { (rows + slot * d).update(from: input + member.token * d, count: d) }
-            let (gate, up, down) = moe.expert(expert, feedForward: ff, embedding: d)
-            let result = expertOut.reserve(m * d)
-            gatedFeedForward(gate: gate, up: up, down: down, input: rows, count: m, size: ff, into: result)
-            for (slot, member) in group.enumerated() {
-                MiniVector.scaleAdd(result + slot * d, member.weight, out + member.token * d, out + member.token * d, d)
-            }
-            if index < expertUse.count, expert < expertUse[index].count { expertUse[index][expert] += m }
-            onExpertFinished?(index, expert)
+            runExpert(index, expert: expert, weights: moe, sizes: sizes, members: members[expert], input: input, into: out)
         }
-        // 共通の専門家（いつも使う）
-        guard let sharedGate = moe.sharedGate, let sharedUp = moe.sharedUp, let sharedDown = moe.sharedDown else { return }
-        let size = sharedUp.rows
+        addSharedExpert(moe, sizes: sizes, input: input, count: n, into: out)
+    }
+
+    /// 専門家 1 つの FFN を、それを選んだトークン（members の expert はトークンの番号）について計算して、重み付きで out に足す
+    private func runExpert(_ index: Int, expert: Int, weights moe: GGUFMoEWeights, sizes: GGUFModelConfig.MoE,
+                           members: [GGUFExperts.Choice], input: In, into out: Out) {
+        let d = config.embeddingSize, ff = shapes[index].feedForwardSize, m = members.count
+        let rows = gathered.reserve(m * d)
+        for (slot, member) in members.enumerated() {
+            (rows + slot * d).update(from: input + member.expert * d, count: d)
+            // Llama 4: 重みは入力に掛ける
+            if sizes.weightsBeforeFeedForward { MiniVector.scale(rows + slot * d, member.weight, rows + slot * d, d) }
+        }
+        let (gate, up, down) = moe.expert(expert, feedForward: ff, embedding: d)
+        let upRows = upBuffer.reserve(m * ff), gateRows = gateBuffer.reserve(m * ff)
+        linear(up, bias: nil, input: rows, count: m, output: upRows)
+        linear(gate, bias: nil, input: rows, count: m, output: gateRows)
+        if let bias = moe.upBias { MiniMath.addBias(bias + expert * ff, to: upRows, rows: m, columns: ff) }
+        if let bias = moe.gateBias { MiniMath.addBias(bias + expert * ff, to: gateRows, rows: m, columns: ff) }
+        expertActivation(sizes.activation, clampLimit: sizes.clampLimit, gate: gateRows, up: upRows, count: m * ff)
+        let result = expertOut.reserve(m * d)
+        linear(down, bias: moe.downBias.map { $0 + expert * d }, input: gateRows, count: m, output: result)
+        for (slot, member) in members.enumerated() {
+            let weight: Float = sizes.weightsBeforeFeedForward ? 1 : member.weight
+            MiniVector.scaleAdd(result + slot * d, weight, out + member.expert * d, out + member.expert * d, d)
+        }
+        if index < expertUse.count, expert < expertUse[index].count { expertUse[index][expert] += m }
+        onExpertFinished?(index, expert)
+    }
+
+    /// 共通の専門家（いつも使う）を out に足す（ゲートがあれば sigmoid(w · x) を掛ける）
+    private func addSharedExpert(_ moe: GGUFMoEWeights, sizes: GGUFModelConfig.MoE, input: In, count n: Int, into out: Out) {
+        guard sizes.sharedFeedForward > 0, let sharedGate = moe.sharedGate, let sharedUp = moe.sharedUp,
+              let sharedDown = moe.sharedDown else { return }
+        let d = config.embeddingSize, size = sharedUp.rows
+        let upRows = upBuffer.reserve(n * size), gateRows = gateBuffer.reserve(n * size)
+        linear(sharedUp, bias: nil, input: input, count: n, output: upRows)
+        linear(sharedGate, bias: nil, input: input, count: n, output: gateRows)
+        let activation: GGUFModelConfig.MoE.Activation = sizes.activation == .swigluOAI ? .silu : sizes.activation
+        expertActivation(activation, clampLimit: 0, gate: gateRows, up: upRows, count: n * size)
         let result = expertOut.reserve(n * d)
-        gatedFeedForward(gate: sharedGate, up: sharedUp, down: sharedDown, input: input, count: n, size: size, into: result)
+        linear(sharedDown, bias: nil, input: gateRows, count: n, output: result)
         for token in 0..<n {
             var scale: Float = 1
             if let gateWeights = moe.sharedRouter {
@@ -612,15 +636,16 @@ final class GGUFModel: GGUFEvaluator {
         }
     }
 
-    /// down(act(gate · x) × (up · x))
-    private func gatedFeedForward(gate: GGUFMatrix, up: GGUFMatrix, down: GGUFMatrix, input: In, count n: Int, size ff: Int,
-                                  into out: Out) {
-        let work = scratch.reserve(n * ff)
-        let upRows = upBuffer.reserve(n * ff), gateRows = gateBuffer.reserve(n * ff)
-        linear(up, bias: nil, input: input, count: n, output: upRows)
-        linear(gate, bias: nil, input: input, count: n, output: gateRows)
-        GGUFKernels.gatedActivation(.silu, gate: gateRows, up: upRows, count: n * ff, scratch: work)
-        linear(down, bias: nil, input: gateRows, count: n, output: out)
+    /// gate = act(gate) × up。SiLU（抑えない）と GELU は、まとめて計算する速いほうを使う
+    private func expertActivation(_ activation: GGUFModelConfig.MoE.Activation, clampLimit: Float, gate: Out, up: In, count: Int) {
+        switch activation {
+        case .silu where clampLimit == 0:
+            GGUFKernels.gatedActivation(.silu, gate: gate, up: up, count: count, scratch: scratch.reserve(count))
+        case .gelu:
+            GGUFKernels.gatedActivation(.gelu, gate: gate, up: up, count: count, scratch: scratch.reserve(count))
+        default:
+            GGUFExperts.activate(activation, clampLimit: clampLimit, gate: gate, up: up, count: count)
+        }
     }
 
     /// 層ごとの入力を足す（Gemma 4）

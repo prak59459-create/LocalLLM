@@ -95,17 +95,25 @@ struct GGUFLayerWeights {
         keyBias = keyBias ?? store.vector(prefix + "attn_k.bias")
         valueBias = valueBias ?? store.vector(prefix + "attn_v.bias")
 
+        // MoE の層は、up・down に専門家の行列を入れておく（使わない）
+        let experts: GGUFMoEWeights? = shape.moe ? try GGUFMoEWeights(prefix: prefix, store: store) : nil
+        let up: GGUFMatrix, down: GGUFMatrix
+        if let experts {
+            up = experts.up
+            down = experts.down
+        } else {
+            up = try store.matrix(prefix + "ffn_up.weight")
+            down = try store.matrix(prefix + "ffn_down.weight")
+        }
         var weights = GGUFLayerWeights(
             query: query, key: ownsCache ? key : nil, value: ownsCache ? value : nil,
             queryBias: queryBias, keyBias: keyBias, valueBias: valueBias,
             output: try store.matrix(prefix + "attn_output.weight"),
-            // ERNIE 4.5 は、注意の出力のバイアスを llama.cpp も使わない
-            outputBias: config.family == .ernie45 ? nil : store.vector(prefix + "attn_output.bias"),
-            up: try store.matrix(prefix + (shape.moe ? "ffn_up_exps.weight" : "ffn_up.weight")),
-            down: try store.matrix(prefix + (shape.moe ? "ffn_down_exps.weight" : "ffn_down.weight")))
+            outputBias: config.dropsAttentionOutputBias ? nil : store.vector(prefix + "attn_output.bias"),
+            up: up, down: down)
         weights.loadNorms(prefix: prefix, store: store, config: config, shape: shape)
-        if shape.moe {
-            weights.moe = try GGUFMoEWeights(prefix: prefix, store: store)
+        if let experts {
+            weights.moe = experts
         } else {
             try weights.loadFeedForward(prefix: prefix, store: store, config: config, size: ff)
         }
@@ -206,11 +214,19 @@ struct GGUFLayerWeights {
 struct GGUFMoEWeights {
     /// 振り分け [専門家][d]
     var router: GGUFMatrix
-    /// [専門家 × ff][d]
+    /// 振り分けの値に足すもの（gpt-oss）と、選ぶときだけ確率に足すもの（DeepSeek V3 など）[専門家]
+    var routerBias: UnsafePointer<Float>?
+    var selectionBias: UnsafePointer<Float>?
+    /// [専門家 × ff][d]。mergedGateUp なら gate と up は同じ [専門家 × 2ff][d]（専門家ごとに gate の ff 行、up の ff 行の順）
     var gate: GGUFMatrix
     var up: GGUFMatrix
+    var mergedGateUp = false
     /// [専門家 × d][ff]
     var down: GGUFMatrix
+    /// 専門家ごとのバイアス（gpt-oss）: gate・up は [専門家][ff]、down は [専門家][d]
+    var gateBias: UnsafePointer<Float>?
+    var upBias: UnsafePointer<Float>?
+    var downBias: UnsafePointer<Float>?
     /// 共通の専門家（いつも使う）
     var sharedGate: GGUFMatrix?
     var sharedUp: GGUFMatrix?
@@ -220,9 +236,20 @@ struct GGUFMoEWeights {
 
     init(prefix: String, store: GGUFWeightStore) throws {
         router = try store.matrix(prefix + "ffn_gate_inp.weight")
-        gate = try store.matrix(prefix + "ffn_gate_exps.weight")
-        up = try store.matrix(prefix + "ffn_up_exps.weight")
+        routerBias = store.vector(prefix + "ffn_gate_inp.bias")
+        selectionBias = store.vector(prefix + "exp_probs_b.bias")
+        if store.has(prefix + "ffn_gate_up_exps.weight") {
+            gate = try store.matrix(prefix + "ffn_gate_up_exps.weight")
+            up = gate
+            mergedGateUp = true
+        } else {
+            gate = try store.matrix(prefix + "ffn_gate_exps.weight")
+            up = try store.matrix(prefix + "ffn_up_exps.weight")
+        }
         down = try store.matrix(prefix + "ffn_down_exps.weight")
+        gateBias = store.vector(prefix + "ffn_gate_exps.bias")
+        upBias = store.vector(prefix + "ffn_up_exps.bias")
+        downBias = store.vector(prefix + "ffn_down_exps.bias")
         if store.has(prefix + "ffn_up_shexp.weight") {
             sharedGate = try store.matrix(prefix + "ffn_gate_shexp.weight")
             sharedUp = try store.matrix(prefix + "ffn_up_shexp.weight")
@@ -231,9 +258,14 @@ struct GGUFMoEWeights {
         sharedRouter = store.vector(prefix + "ffn_gate_inp_shexp.weight")
     }
 
+    /// gate・up の、専門家 1 つの行の数（まとめてあれば 2 × ff）
+    func expertRows(feedForward ff: Int) -> Int { mergedGateUp ? 2 * ff : ff }
+
     /// 専門家 e の重み
     func expert(_ e: Int, feedForward ff: Int, embedding d: Int) -> (gate: GGUFMatrix, up: GGUFMatrix, down: GGUFMatrix) {
-        (gate.slice((e * ff)..<((e + 1) * ff)), up.slice((e * ff)..<((e + 1) * ff)), down.slice((e * d)..<((e + 1) * d)))
+        let first = e * expertRows(feedForward: ff)
+        let upFirst = mergedGateUp ? first + ff : first
+        return (gate.slice(first..<(first + ff)), up.slice(upFirst..<(upFirst + ff)), down.slice((e * d)..<((e + 1) * d)))
     }
 }
 

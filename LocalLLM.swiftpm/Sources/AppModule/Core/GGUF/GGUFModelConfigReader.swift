@@ -18,7 +18,8 @@ extension GGUFModelConfig {
     private static func rules(_ family: Family, file: GGUFFile) -> Rules {
         var rules = Rules()
         switch family {
-        case .llama, .mistral3, .internlm2, .xverse, .baichuan, .ernie45, .granite, .granitemoe, .minicpm, .smollm3, .maincoder, .chatglm:
+        case .llama, .mistral3, .internlm2, .xverse, .baichuan, .ernie45, .granite, .granitemoe, .minicpm, .smollm3, .maincoder, .chatglm,
+             .deepseek, .bailingmoe, .ernie45moe:
             rules.splitPairs = false
         case .glm4:
             // 画像も扱う版（GLM-4V）は M-RoPE（文章だけなら NEOX と同じ）
@@ -34,7 +35,8 @@ extension GGUFModelConfig {
         case .olmo:
             rules.splitPairs = false
             rules.norm = .layer
-        case .qwen, .qwen2, .qwen2vl, .qwen3, .qwen3vl, .phi3, .exaone, .seedOSS, .openelm, .lfm2, .qwen35, .qwen2moe, .qwen3moe, .olmoe:
+        case .qwen, .qwen2, .qwen2vl, .qwen3, .qwen3vl, .phi3, .exaone, .seedOSS, .openelm, .lfm2, .qwen35, .qwen2moe, .qwen3moe, .olmoe,
+             .qwen3vlmoe:
             break
         case .plamo:
             rules.parallel = true
@@ -85,7 +87,10 @@ extension GGUFModelConfig {
         self.family = family
         name = file.name
         quantization = file.dominantQuantization
-        layerCount = try Self.require(file, "block_count")
+        // 最後の nextn_predict_layers 層は先読み（MTP）用で、ふつうの計算には使わない（llama.cpp の n_layer()）。
+        // 先読み用のモデル（gemma4-assistant）は、全部の層がその先読みの層
+        let nextn = family == .gemma4Assistant ? 0 : max(0, file.archInt("nextn_predict_layers") ?? 0)
+        layerCount = try Self.require(file, "block_count") - nextn
         embeddingSize = try Self.require(file, "embedding_length")
         guard layerCount > 0, embedding.columns == embeddingSize else { throw GGUFError.invalid("token_embd shape") }
         vocabSize = embedding.rows
@@ -115,7 +120,7 @@ extension GGUFModelConfig {
         let read = try Self.readShapes(file, family: family, rules: rules, layers: layerCount, embeddingSize: embeddingSize,
                                        slidingWindow: slidingWindow, slidingLayers: slidingLayers, deltaLayers: deltaLayers)
         deltaNet = try Self.deltaNetSizes(file, family: family)
-        moe = try Self.moeSizes(file, family: family)
+        moe = try Self.moeSizes(file, family: family, layers: layerCount)
         attentionOutputGate = family == .qwen35
         let shapes = read.shapes, fullHead = read.fullHead, slidingHead = read.slidingHead
         layerShapes = shapes
@@ -224,8 +229,7 @@ extension GGUFModelConfig {
             let kvLayer = index >= ownCache ? ownCache - (sliding ? 2 : 1) : index
             // MoE の層は、専門家 1 つの大きさ
             let moe = file.has("blk.\(index).ffn_gate_inp.weight")
-            let ff = moe ? (file.tensor("blk.\(index).ffn_up_exps.weight")?.dimensions.dropFirst().first ?? 0)
-                         : try feedForwardSize(file, layer: index)
+            let ff = moe ? (expertFeedForward(file, layer: index) ?? 0) : try feedForwardSize(file, layer: index)
             let delta = deltaLayers[index]
             shapes.append(Layer(headCount: heads[index], kvHeadCount: convolution ? heads[index] : kvHeads[index],
                                 headSize: sliding ? slidingHead : fullHead, feedForwardSize: ff,
@@ -248,27 +252,72 @@ extension GGUFModelConfig {
     }
 
     /// 専門家の混合（MoE）の大きさと選び方（llama.cpp の各系列の build_moe_ffn の引数と同じ）
-    private static func moeSizes(_ file: GGUFFile, family: Family) throws -> MoE? {
-        guard moeFamilies.contains(family), let up = file.tensor("blk.0.ffn_up_exps.weight") ?? firstExperts(file) else { return nil }
+    private static func moeSizes(_ file: GGUFFile, family: Family, layers: Int) throws -> MoE? {
+        guard moeFamilies.contains(family), let up = firstExperts(file) else { return nil }
         let count = try require(file, "expert_count")
         let used = try require(file, "expert_used_count")
         guard count > 0, used > 0, used <= count, up.dimensions.count == 3 else {
             throw GGUFError.unsupportedArchitecture("\(file.architecture) (experts)")
         }
-        let shared = (0..<(file.archInt("block_count") ?? 1)).lazy
-            .compactMap { file.tensor("blk.\($0).ffn_up_shexp.weight")?.dimensions.dropFirst().first }.first ?? 0
-        let gated = (0..<(file.archInt("block_count") ?? 1)).contains { file.has("blk.\($0).ffn_gate_inp_shexp.weight") }
-        return MoE(expertCount: count, expertsUsed: used, expertFeedForward: up.dimensions[1], sharedFeedForward: shared,
-                   sharedGated: gated, normalizeWeights: family == .qwen3moe || family == .granitemoe,
-                   weightScale: Float(file.archDouble("expert_weights_scale") ?? 0))
+        let merged = up.name.hasSuffix("ffn_gate_up_exps.weight")
+        // 共通の専門家は、llama.cpp がそれを足す系列だけ（ファイルにあっても使わない系列がある）
+        var shared = 0
+        if sharedExpertFamilies.contains(family) {
+            shared = (0..<layers).lazy.compactMap { file.tensor("blk.\($0).ffn_up_shexp.weight")?.dimensions.dropFirst().first }.first ?? 0
+        }
+        let gated = shared > 0 && (0..<layers).contains { file.has("blk.\($0).ffn_gate_inp_shexp.weight") }
+        let ff: Int = merged ? up.dimensions[1] / 2 : up.dimensions[1]
+        let normalize = normalizesExpertWeights(family, file: file)
+        let scale = Float(file.archDouble("expert_weights_scale") ?? 0)
+        var moe = MoE(expertCount: count, expertsUsed: used, expertFeedForward: ff, sharedFeedForward: shared, sharedGated: gated,
+                      normalizeWeights: normalize, weightScale: scale)
+        moe.gating = expertGating(family, file: file)
+        if let groups = file.archInt("expert_group_count"), groups > 1 {
+            guard count % groups == 0 else { throw GGUFError.unsupportedArchitecture("\(file.architecture) (expert groups)") }
+            moe.groupCount = groups
+            moe.groupsUsed = min(groups, max(1, file.archInt("expert_group_used_count") ?? groups))
+        }
+        return moe
     }
 
+    /// 専門家の gate・up の重み（どれか 1 つ。gate と up がまとまっているものも）
     private static func firstExperts(_ file: GGUFFile) -> GGUFTensorInfo? {
-        file.tensors.first { $0.name.hasSuffix("ffn_up_exps.weight") }
+        file.tensors.first { $0.name.hasSuffix("ffn_up_exps.weight") || $0.name.hasSuffix("ffn_gate_up_exps.weight") }
+    }
+
+    /// 層の専門家 1 つの FFN の大きさ（MoE の層でなければ nil）
+    private static func expertFeedForward(_ file: GGUFFile, layer: Int) -> Int? {
+        if let up = file.tensor("blk.\(layer).ffn_up_exps.weight"), up.dimensions.count == 3 { return up.dimensions[1] }
+        if let merged = file.tensor("blk.\(layer).ffn_gate_up_exps.weight"), merged.dimensions.count == 3 { return merged.dimensions[1] / 2 }
+        return nil
+    }
+
+    /// 選んだ専門家の重みを合計で割るか（llama.cpp の各系列の norm_w）
+    private static func normalizesExpertWeights(_ family: Family, file: GGUFFile) -> Bool {
+        switch family {
+        case .qwen2moe, .olmoe, .deepseek:
+            return false
+        case .bailingmoe:
+            return file.bool("\(file.architecture).expert_weights_norm") ?? false
+        default:
+            return true
+        }
+    }
+
+    /// 振り分けの値から確率を出す方法（llama.cpp の expert_gating_func。決まっている系列はその値）
+    private static func expertGating(_ family: Family, file: GGUFFile) -> MoE.Gating {
+        switch family {
+        default:
+            return .softmax
+        }
     }
 
     /// 専門家の混合に対応している系列
-    static let moeFamilies: Set<Family> = [.qwen2moe, .qwen3moe, .olmoe, .granitemoe]
+    static let moeFamilies: Set<Family> = [.qwen2moe, .qwen3moe, .olmoe, .granitemoe, .llama, .qwen3vlmoe, .deepseek, .ernie45moe,
+                                           .bailingmoe]
+
+    /// 共通の専門家（ffn_*_shexp）を足す系列
+    private static let sharedExpertFamilies: Set<Family> = [.qwen2moe, .granitemoe, .deepseek, .ernie45moe, .bailingmoe]
 
     /// Gated DeltaNet の層（Qwen3.5: メタデータの層の並びか、full_attention_interval 層ごとに 1 層だけ注意）
     private static func deltaNetLayers(_ file: GGUFFile, family: Family, layers: Int) -> [Bool] {
@@ -542,13 +591,23 @@ extension GGUFModelConfig {
         }
     }
 
-    /// 専門家の重み: 振り分け [専門家][d]、gate・up [専門家 × ff][d]、down [専門家 × d][ff]、共通の専門家
+    /// 専門家の重み: 振り分け [専門家][d]、gate・up [専門家 × ff][d]（まとめてあれば [専門家 × 2ff][d]）、down [専門家 × d][ff]、
+    /// 共通の専門家
     private func validateExperts(_ file: GGUFFile, prefix: String, moe: MoE, feedForward ff: Int) throws {
         let d = embeddingSize, count = moe.expertCount
         try check(file, prefix + "ffn_gate_inp.weight", rows: count, columns: d)
-        try check(file, prefix + "ffn_gate_exps.weight", rows: count * ff, columns: d)
-        try check(file, prefix + "ffn_up_exps.weight", rows: count * ff, columns: d)
+        if file.has(prefix + "ffn_gate_up_exps.weight") {
+            try check(file, prefix + "ffn_gate_up_exps.weight", rows: count * 2 * ff, columns: d)
+        } else {
+            try check(file, prefix + "ffn_gate_exps.weight", rows: count * ff, columns: d)
+            try check(file, prefix + "ffn_up_exps.weight", rows: count * ff, columns: d)
+        }
         try check(file, prefix + "ffn_down_exps.weight", rows: count * d, columns: ff)
+        try check(file, prefix + "ffn_gate_inp.bias", rows: 1, columns: count, optional: true)
+        try check(file, prefix + "exp_probs_b.bias", rows: 1, columns: count, optional: true)
+        try check(file, prefix + "ffn_gate_exps.bias", rows: count, columns: ff, optional: true)
+        try check(file, prefix + "ffn_up_exps.bias", rows: count, columns: ff, optional: true)
+        try check(file, prefix + "ffn_down_exps.bias", rows: count, columns: d, optional: true)
         if moe.sharedFeedForward > 0, file.has(prefix + "ffn_up_shexp.weight") {
             let shared = moe.sharedFeedForward
             try check(file, prefix + "ffn_gate_shexp.weight", rows: shared, columns: d)
@@ -618,6 +677,8 @@ extension GGUFModelConfig {
             "ssm_norm.weight", "ssm_out.weight",
             "ffn_gate_inp.weight", "ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight",
             "ffn_gate_shexp.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight", "ffn_gate_inp_shexp.weight",
+            "ffn_gate_up_exps.weight", "ffn_gate_inp.bias", "exp_probs_b.bias", "ffn_gate_exps.bias", "ffn_up_exps.bias",
+            "ffn_down_exps.bias",
         ]
         for layer in 0..<layerCount {
             for suffix in perLayer where file.has("blk.\(layer).\(suffix)") { names.append("blk.\(layer).\(suffix)") }
@@ -629,6 +690,8 @@ extension GGUFModelConfig {
     static func isVectorTensor(_ name: String) -> Bool {
         name.hasSuffix("norm.weight") || name.hasSuffix("norm.bias") || name.hasSuffix("layer_output_scale.weight")
             || name.hasSuffix("shortconv.conv.weight") || name.hasSuffix("ssm_conv1d.weight")
+            // 専門家ごとのバイアス [専門家][ff]（行列の形でも、足すだけ）
+            || name.hasSuffix("_exps.bias")
     }
 
     /// 量子化したまま置く重み（行ごとに取り出すだけで、掛け算には使わない大きな表）

@@ -157,6 +157,14 @@ def build_tiny(arch, path, seed):
 
 
 def reference_logits(path, tokens, n_ctx):
+    # LLAMA_DUMP_LOGITS があれば、llama.cpp の libllama で作った Tools/gguf/dump_logits.cpp を使う
+    # （llama-cpp-python より新しい llama.cpp の構造を使える）
+    tool = os.environ.get("LLAMA_DUMP_LOGITS")
+    if tool:
+        import subprocess
+        out = subprocess.run([tool, path, str(n_ctx)] + [str(t) for t in tokens], capture_output=True, check=True).stdout
+        vocab = int(np.frombuffer(out[:4], dtype=np.int32)[0])
+        return np.frombuffer(out[4:], dtype=np.float32).reshape(len(tokens), vocab).copy()
     import llama_cpp
     # KV キャッシュは Float32 で持たせる（既定の半精度だと、その丸めの分だけ値がずれる）
     model = llama_cpp.Llama(path, n_ctx=n_ctx, n_batch=512, logits_all=True, verbose=False, n_threads=2, flash_attn=False,

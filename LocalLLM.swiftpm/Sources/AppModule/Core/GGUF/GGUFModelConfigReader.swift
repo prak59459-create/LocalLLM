@@ -19,7 +19,7 @@ extension GGUFModelConfig {
         var rules = Rules()
         switch family {
         case .llama, .mistral3, .internlm2, .xverse, .baichuan, .ernie45, .granite, .granitemoe, .minicpm, .smollm3, .maincoder, .chatglm,
-             .deepseek, .bailingmoe, .ernie45moe, .graniteSWA:
+             .deepseek, .bailingmoe, .ernie45moe, .graniteSWA, .llama4:
             rules.splitPairs = false
         case .glm4:
             // 画像も扱う版（GLM-4V）は M-RoPE（文章だけなら NEOX と同じ）
@@ -170,13 +170,27 @@ extension GGUFModelConfig {
                                                                      shape: shapes[firstAttention])
         convolutionLength = Self.lfm2Families.contains(family) ? (file.archInt("shortconv.l_cache") ?? 3) : 0
         hasValueNorm = family == .gemma4
-        qkNormAfterRope = family == .maincoder || family == .hunyuanMoE
+        qkNormAfterRope = family == .maincoder || family == .hunyuanMoE || family == .llama4
+        if family == .llama4 {
+            // Llama 4: RoPE を使う層の q・k を、重みのない RMSNorm で（RoPE のあと）。128 個の専門家の Maverick は使わない
+            unitQKNorm = (moe?.expertCount ?? 0) != 128
+            if unitQKNorm { (hasQKNorm, qkNormIsFull) = (true, false) }
+        }
         perLayerInputSize = file.has("per_layer_token_embd.weight") ? (file.archInt("embedding_length_per_layer_input") ?? 0) : 0
         if family == .gemma4Assistant {
             drafterOutputSize = try Self.require(file, "embedding_length_out")
         }
         applyScales(family: family, file: file, headSize: fullHead, gemmaEmbedding: rules.gemmaEmbedding)
 
+        if family == .llama4 {
+            // sliding_window = 0 の Llama 4 は、llama.cpp でも温度の調整の値が無くて動かない。直近を見る層の底が違うものは扱えない
+            if file.archInt("attention.sliding_window") == 0 {
+                throw GGUFError.unsupportedArchitecture("llama4 (sliding_window = 0)")
+            }
+            if let swaBase = file.archDouble("rope.freq_base_swa"), Float(swaBase) != ropeBase {
+                throw GGUFError.unsupportedArchitecture("llama4 (rope.freq_base_swa)")
+            }
+        }
         if family == .baichuan && layerCount != 32 {
             // llama.cpp は 7B（32 層）だけ RoPE、それ以外は ALiBi
             throw GGUFError.unsupportedArchitecture("baichuan (ALiBi)")
@@ -306,6 +320,11 @@ extension GGUFModelConfig {
         if family == .kolibri1 { moe.selectionBiasOnLogits = true }
         // Cohere2 MoE: 共通の専門家がある層は (専門家 + 共通の専門家) × 0.5
         if family == .cohere2moe { moe.sharedMixScale = 0.5 }
+        // Llama 4: sigmoid で 1 つ選び、重みは専門家の FFN の入力に掛ける（合計で割らない）
+        if family == .llama4 {
+            moe.gating = .sigmoid
+            moe.weightsBeforeFeedForward = true
+        }
         if family == .maple {
             // Maple: silu(min(gate, l)) × clamp(up, ±l)（l は swiglu_clamp_exp。層ごとの値が同じときだけ）
             moe.clampLimit = try swigluClamp(file, layers: layers)
@@ -349,7 +368,7 @@ extension GGUFModelConfig {
     /// 選んだ専門家の重みを合計で割るか（llama.cpp の各系列の norm_w）
     private static func normalizesExpertWeights(_ family: Family, file: GGUFFile) -> Bool {
         switch family {
-        case .qwen2moe, .olmoe, .deepseek, .gptOSS:
+        case .qwen2moe, .olmoe, .deepseek, .gptOSS, .llama4:
             return false
         case .bailingmoe, .glm4moe, .dots1, .bailingmoe2, .exaoneMoE, .hyV3, .afmoe, .flint, .kolibri1, .cohere2moe:
             return file.bool("\(file.architecture).expert_weights_norm") ?? false
@@ -390,7 +409,7 @@ extension GGUFModelConfig {
     static let moeFamilies: Set<Family> = [.qwen2moe, .qwen3moe, .olmoe, .granitemoe, .llama, .qwen3vlmoe, .deepseek, .ernie45moe,
                                            .bailingmoe, .glm4moe, .dots1, .smallthinker, .lfm2moe, .qwen35moe, .hunyuanMoE, .minimaxM2,
                                            .bailingmoe2, .exaoneMoE, .hyV3, .mellum, .afmoe, .gptOSS, .flint, .kolibri1, .maple,
-                                           .phimoe, .graniteSWA, .cohere2moe, .dbrx]
+                                           .phimoe, .graniteSWA, .cohere2moe, .dbrx, .llama4]
 
     /// 専門家の重みの倍率を llama.cpp が 1 に決めている系列（expert_weights_scale を読まない）
     private static let unitScaleFamilies: Set<Family> = [.kolibri1, .maple]
@@ -398,7 +417,7 @@ extension GGUFModelConfig {
     /// 共通の専門家（ffn_*_shexp）を足す系列
     private static let sharedExpertFamilies: Set<Family> = [.qwen2moe, .granitemoe, .deepseek, .ernie45moe, .bailingmoe, .glm4moe,
                                                             .dots1, .qwen35moe, .hunyuanMoE, .bailingmoe2, .exaoneMoE, .hyV3,
-                                                            .afmoe, .flint, .kolibri1, .graniteSWA, .cohere2moe]
+                                                            .afmoe, .flint, .kolibri1, .graniteSWA, .cohere2moe, .llama4]
 
     /// 共通の専門家の gate と up が 1 つにまとまっているか（ffn_gate_shexp が無い）
     static func hasFusedSharedExpert(_ file: GGUFFile, layers: Int) -> Bool {
@@ -446,6 +465,11 @@ extension GGUFModelConfig {
            original > 0 {
             // 学習時より長い文脈に伸ばす仕組みのうち、YaRN と LongRoPE（rope_factors_long）以外は使わないので、学習時の長さまでにする
             context = min(context, original)
+        }
+        if family == .llama4 {
+            // Llama 4 の、8192 トークンずつに区切る注意と、RoPE を使わない層の温度の調整は、8191 番目より前の位置では効かない。
+            // それより長い文脈は使わない（その中では、ふつうの注意と同じ計算になる）
+            context = min(context, 8191)
         }
         if family == .mistral3, (file.archDouble("attention.temperature_scale") ?? 0) != 0 {
             // 長い文脈で q を強める仕組みは、元の長さの中では効かないので、その長さまでにする
@@ -536,7 +560,7 @@ extension GGUFModelConfig {
     /// その層で位置の回転（RoPE）を使うか
     private static func usesRope(family: Family, file: GGUFFile, layer: Int, sliding: Bool, hasSliding: Bool) -> Bool {
         switch family {
-        case .smollm3:
+        case .smollm3, .llama4:
             // 4 層ごとに 1 層は回転しない（NoPE）
             return (layer + 1) % 4 != 0
         case .afmoe:
@@ -707,7 +731,7 @@ extension GGUFModelConfig {
             try check(file, prefix + "ffn_up.weight", rows: ff, columns: d)
         }
         try check(file, prefix + "ffn_down.weight", rows: d, columns: ff)
-        if hasQKNorm {
+        if hasQKNorm && !unitQKNorm {
             let width = qkNormIsFull ? q : shape.headSize
             try checkVector(file, prefix + "attn_q_norm.weight", width: width, orPerHead: q)
             if ownsCache { try checkVector(file, prefix + "attn_k_norm.weight", width: qkNormIsFull ? kv : shape.headSize, orPerHead: kv) }

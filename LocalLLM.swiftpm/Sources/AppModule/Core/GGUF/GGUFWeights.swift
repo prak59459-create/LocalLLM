@@ -199,7 +199,13 @@ struct GGUFLayerWeights {
             feedForwardNorm = store.vector(prefix + name + ".weight")
             feedForwardNormBias = store.vector(prefix + name + ".bias")
         }
-        if config.hasQKNorm {
+        if config.unitQKNorm {
+            // Llama 4: RoPE を使う層だけ、重みのない（すべて 1 の）RMSNorm
+            if shape.usesRope {
+                queryNorm = GGUFUnitWeights.ones(shape.headSize)
+                keyNorm = GGUFUnitWeights.ones(shape.headSize)
+            }
+        } else if config.hasQKNorm {
             queryNorm = store.vector(prefix + "attn_q_norm.weight")
             keyNorm = store.vector(prefix + "attn_k_norm.weight")
             if !config.qkNormIsFull {
@@ -315,6 +321,21 @@ struct GGUFDeltaNetWeights {
 }
 
 /// 層の外の重み
+/// すべて 1 の重み（重みのない正規化を、重みのある正規化の計算で行うため）。アプリが終わるまで置いておく
+enum GGUFUnitWeights {
+    private static let capacity = 1 << 14
+    private static let storage: UnsafeMutablePointer<Float> = {
+        let pointer = UnsafeMutablePointer<Float>.allocate(capacity: capacity)
+        pointer.initialize(repeating: 1, count: capacity)
+        return pointer
+    }()
+
+    static func ones(_ count: Int) -> UnsafePointer<Float> {
+        precondition(count <= capacity, "unit weights: \(count) > \(capacity)")
+        return UnsafePointer(storage)
+    }
+}
+
 struct GGUFGlobalWeights {
     var embedding: GGUFMatrix
     var positions: GGUFMatrix?

@@ -295,7 +295,8 @@ def build(name, spec, path, seed):
             w.add_tensor(p + spec["ffn_norm_name"] + ".weight", norm(DIM))
             if spec["norm_bias"]:
                 w.add_tensor(p + spec["ffn_norm_name"] + ".bias", bias(DIM))
-        if moe and i >= moe.get("dense_lead", 0):
+        # every: (層の番号 + 1) が every の倍数の層だけ専門家（Llama 4 の interleave_moe_layer_step）
+        if moe and i >= moe.get("dense_lead", 0) and (i + 1) % moe.get("every", 1) == 0:
             e, f = moe["experts"], (ff if dense_sized else moe["ff"])
             w.add_tensor(p + "ffn_gate_inp.weight", mat(e, DIM))
             if moe.get("router_bias"):
@@ -640,6 +641,10 @@ MORE_MOE_SPECS = {
     # DBRX: LayerNorm（バイアスなし）・q k v をまとめた射影の値を ±clamp_kqv に抑える・FFN の前の正規化は attn_output_norm
     "dbrx": dict(norm="layer", qkv="fused", output=True, ffn_norm_name="attn_output_norm",
                  meta={"attention.clamp_kqv": 0.8}, moe=dict(experts=4, used=2, dense_sized=True)),
+    # Llama 4: 2 層ごとに専門家（sigmoid で 1 つ、重みは FFN の入力に・共通の専門家）・4 層ごとに RoPE なし・
+    # RoPE を使う層は q・k を重みのない RMSNorm で（RoPE のあと）
+    "llama4": dict(output=True, layers=5, meta={"interleave_moe_layer_step": 2},
+                   moe=dict(experts=4, used=1, ff=16, shared=16, shared_key=False, every=2)),
 }
 
 

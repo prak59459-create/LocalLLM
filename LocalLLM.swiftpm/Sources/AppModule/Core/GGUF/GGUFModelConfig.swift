@@ -16,7 +16,7 @@ struct GGUFModelConfig: Codable, Equatable, Sendable {
         case qwen3vlmoe, deepseek, bailingmoe, ernie45moe = "ernie4_5-moe"
         case glm4moe, dots1, smallthinker, lfm2moe, qwen35moe, hunyuanMoE = "hunyuan-moe", minimaxM2 = "minimax-m2"
         case bailingmoe2, exaoneMoE = "exaone-moe", hyV3 = "hy_v3", mellum, afmoe, gptOSS = "gpt-oss", flint
-        case kolibri1, maple, phimoe, graniteSWA = "granite_swa", cohere2moe, dbrx
+        case kolibri1, maple, phimoe, graniteSWA = "granite_swa", cohere2moe, dbrx, llama4
         /// Gemma 4 の MTP（先読み）用の小さなモデル。本体の隠れ状態と KV キャッシュを使う
         case gemma4Assistant = "gemma4-assistant"
     }
@@ -321,6 +321,8 @@ struct GGUFModelConfig: Codable, Equatable, Sendable {
     var ropeOriginalContext = 0
     /// q・k・v の射影の値を ±qkvClamp に抑える（attention.clamp_kqv。DBRX・OLMo。0 なら抑えない）
     var qkvClamp: Float = 0
+    /// RoPE を使う層の q・k を、重みのない RMSNorm でヘッドごとに正規化する（RoPE のあと。Llama 4 の L2Norm）
+    var unitQKNorm = false
 
     var kvSize: Int { kvHeadCount * headSize }
     var querySize: Int { headCount * headSize }
@@ -412,7 +414,7 @@ struct GGUFModelConfig: Codable, Equatable, Sendable {
         case learnedPositions, residualScale, logitScale, perLayerInputSize, slidingRopeDimensions
         case ropeFactorsOnSlidingLayers, slidingRopeScale, qkNormAfterRope, convolutionLength, yarn
         case deltaNet, attentionOutputGate, moe, drafterOutputSize, attentionGate, hasAttentionSinks
-        case ropeAttentionFactor, ropeOriginalContext, qkvClamp
+        case ropeAttentionFactor, ropeOriginalContext, qkvClamp, unitQKNorm
     }
 
     init(from decoder: Decoder) throws {
@@ -473,5 +475,6 @@ struct GGUFModelConfig: Codable, Equatable, Sendable {
         ropeAttentionFactor = try c.decodeIfPresent(Float.self, forKey: .ropeAttentionFactor) ?? 1
         ropeOriginalContext = try c.decodeIfPresent(Int.self, forKey: .ropeOriginalContext) ?? 0
         qkvClamp = try c.decodeIfPresent(Float.self, forKey: .qkvClamp) ?? 0
+        unitQKNorm = try c.decodeIfPresent(Bool.self, forKey: .unitQKNorm) ?? false
     }
 }

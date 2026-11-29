@@ -52,7 +52,7 @@ final class GGUFMetalKernelBenchTests: XCTestCase {
         let queue = try XCTUnwrap(device.makeCommandQueue())
         let matrices = GGUFMetalModel.supportsMatrices(device)
         let source = GGUFMetalSource.code + "\n" + (matrices ? GGUFMetalSource.matrixCode + "\n" : "") + Self.source
-        let library = try device.makeLibrary(source: source, options: nil)
+        let library = try device.makeLibrary(source: source, options: GGUFMetalModel.compileOptions())
         var pipelines: [String: MTLComputePipelineState] = [:]
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
             if let pipeline = pipelines[name] { return pipeline }
@@ -108,7 +108,7 @@ final class GGUFMetalKernelBenchTests: XCTestCase {
         guard GGUFFixtures.realModels != nil else { throw XCTSkip("set LOCALLLM_GGUF_MODELS to run") }
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         let queue = try XCTUnwrap(device.makeCommandQueue())
-        let library = try device.makeLibrary(source: GGUFMetalSource.code + "\n" + Self.source, options: nil)
+        let library = try device.makeLibrary(source: GGUFMetalSource.code + "\n" + Self.source, options: GGUFMetalModel.compileOptions())
         var pipelines: [String: MTLComputePipelineState] = [:]
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
             if let pipeline = pipelines[name] { return pipeline }
@@ -142,7 +142,7 @@ final class GGUFMetalKernelBenchTests: XCTestCase {
         guard GGUFFixtures.realModels != nil else { throw XCTSkip("set LOCALLLM_GGUF_MODELS to run") }
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())
         let queue = try XCTUnwrap(device.makeCommandQueue())
-        let library = try device.makeLibrary(source: GGUFMetalSource.code, options: nil)
+        let library = try device.makeLibrary(source: GGUFMetalSource.code, options: GGUFMetalModel.compileOptions())
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
             try device.makeComputePipelineState(function: try XCTUnwrap(library.makeFunction(name: name), name))
         }

@@ -160,6 +160,8 @@ final class GGUFRepositoryTests: XCTestCase {
         XCTAssertTrue(GGUFNaming.isStandaloneModel("a/Model-Q4_K_M.gguf"))
         XCTAssertFalse(GGUFNaming.isStandaloneModel("mmproj-model-f16.gguf"))
         XCTAssertFalse(GGUFNaming.isStandaloneModel("mtp-gemma-4-E2B-it-Q4_0.gguf"))
+        XCTAssertFalse(GGUFNaming.isStandaloneModel("SmallThinker-4B-A0.6B-Instruct.Q4_0.powerinfer.gguf"))
+        XCTAssertTrue(GGUFNaming.isStandaloneModel("SmallThinker-4B-A0.6B-Instruct.Q4_0.gguf"))
         // 先読み（MTP）用のモデル: 浅い場所の 8 ビットのものを選び、Gemma 4 のものだけ
         let entries = ["gemma-4-E2B-it-Q4_0.gguf", "MTP/mtp-gemma-4-E2B-it-BF16.gguf", "MTP/mtp-gemma-4-E2B-it-Q8_0.gguf",
                        "mtp-gemma-4-E2B-it.gguf"].map { HFFileEntry(path: $0, size: 10, lfsSHA256: nil) }

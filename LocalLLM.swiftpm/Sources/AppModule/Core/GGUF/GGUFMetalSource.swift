@@ -78,11 +78,52 @@ enum GGUFMetalSource {
         /// 注意の出力のゲート（Qwen3.5）
         case splitQueryGate = "split_query_gate"
         case sigmoidGate = "sigmoid_gate"
+        case attentionGate = "attention_gate"
         case scaleAdd = "scale_add"
         case gatedActivation = "gated_activation"
         case convolutionPrepare = "convolution_prepare"
         case convolutionApply = "convolution_apply"
+        /// 専門家の混合（MoE）
+        case moeRoute = "moe_route"
+        case moePlan = "moe_plan"
+        case moeGateUpF32 = "moe_gate_up_f32"
+        case moeGateUpQ8 = "moe_gate_up_q8"
+        case moeGateUpQ4 = "moe_gate_up_q4"
+        case moeGateUpQ5 = "moe_gate_up_q5"
+        case moeDownF32 = "moe_down_f32"
+        case moeDownQ8 = "moe_down_q8"
+        case moeDownQ4 = "moe_down_q4"
+        case moeDownQ5 = "moe_down_q5"
+        case moeCombine = "moe_combine"
+        case moeSharedGate = "moe_shared_gate"
+
+        /// 専門家の gate・up と down の計算（format: 0 = Float32、8・4・5 = ビット数）
+        static func moeGateUp(format: Int) -> Kernel {
+            switch format {
+            case 8: return .moeGateUpQ8
+            case 4: return .moeGateUpQ4
+            case 5: return .moeGateUpQ5
+            default: return .moeGateUpF32
+            }
+        }
+
+        static func moeDown(format: Int) -> Kernel {
+            switch format {
+            case 8: return .moeDownQ8
+            case 4: return .moeDownQ4
+            case 5: return .moeDownQ5
+            default: return .moeDownF32
+            }
+        }
     }
+
+    /// 専門家の gate・up・down の計算で、SIMD グループ 1 つが受け持つ行と、1 回に受け持つトークンの数
+    static let moeRows = 2
+    static let moeTokens = 4
+    /// 専門家の数と、1 トークンで使う専門家の数の上限（振り分けの threadgroup のメモリ）
+    static let moeMaxExperts = 1024
+    static let moeMaxUsed = 32
+    static let moeMaxGroups = 64
 
     /// Args.flags の意味
     enum Flag {
@@ -1307,8 +1348,10 @@ enum GGUFMetalSource {
     template [[host_name("attention_scores_half")]] kernel attention_scores_half_t attention_scores_t<half>;
 
     // スコアを重み（合計 1）にする。threadgroup = トークン × ヘッドの 1 行で、見える位置をスレッド全部で分ける
+    // flags の 1 があれば、ヘッドごとのシンク（sinks[ヘッド]）を分母にだけ足す（gpt-oss など）
     kernel void attention_softmax(device float *scores [[buffer(0)]],
-                                  constant Args &a [[buffer(1)]],
+                                  device const float *sinks [[buffer(1)]],
+                                  constant Args &a [[buffer(2)]],
                                   uint row [[threadgroup_position_in_grid]],
                                   uint tid [[thread_position_in_threadgroup]],
                                   uint threads [[threads_per_threadgroup]],
@@ -1319,16 +1362,21 @@ enum GGUFMetalSource {
         uint position = a.start + row / a.heads;
         uint first = first_visible(position, a.window);
         device float *weights = scores + row * a.total;
+        bool sink = (a.flags & 1u) != 0u;
+        float sinkValue = sink ? sinks[row % a.heads] : 0.0f;
         float peak = -3.0e38f;
         for (uint t = first + tid; t <= position; t += threads) { peak = max(peak, weights[t]); }
         peak = group_max(peak, shared, lane, simd, simds);
+        if (sink) { peak = max(peak, sinkValue); }
         float sum = 0.0f;
         for (uint t = first + tid; t <= position; t += threads) {
             float e = exp(weights[t] - peak);
             weights[t] = e;
             sum += e;
         }
-        float inverse = 1.0f / group_sum(sum, shared, lane, simd, simds);
+        float total = group_sum(sum, shared, lane, simd, simds);
+        if (sink) { total += exp(sinkValue - peak); }
+        float inverse = 1.0f / total;
         for (uint t = first + tid; t <= position; t += threads) { weights[t] *= inverse; }
     }
 
@@ -1565,6 +1613,25 @@ enum GGUFMetalSource {
         x[gid] *= 1.0f / (1.0f + exp(-gate[gid]));
     }
 
+    // 注意の出力 × f(ゲート + ヘッドごとのバイアス)（AFMoE など。ゲートは別の行列で入力から計算したもの）。gid = 要素（count 個）。
+    // size = ヘッドの大きさ、heads = ヘッドの数、columns = ゲートの 1 トークンの数（q なら要素ごと、ヘッドの数ならヘッドごと）、
+    // flags: 8192 = f は softplus（ほかは sigmoid）、16384 = ヘッドごとのバイアス
+    kernel void attention_gate(device float *x [[buffer(0)]],
+                               device const float *gate [[buffer(1)]],
+                               device const float *bias [[buffer(2)]],
+                               constant Args &a [[buffer(3)]],
+                               uint gid [[thread_position_in_grid]]) {
+        if (gid >= a.count) { return; }
+        uint q = a.heads * a.size;
+        uint token = gid / q;
+        uint i = gid % q;
+        uint head = i / a.size;
+        float g = a.columns == q ? gate[token * q + i] : gate[token * a.columns + head];
+        if ((a.flags & 16384u) != 0u) { g += bias[head]; }
+        float f = ((a.flags & 8192u) != 0u) ? (g > 20.0f ? g : log(1.0f + exp(g))) : 1.0f / (1.0f + exp(-g));
+        x[gid] *= f;
+    }
+
     // gate = act(gate) × up（flags に 128 があれば up と掛けない）。gid = 要素。
     // inStride > 0 なら、up は columns 個ごとに inStride ずつ進む（層ごとの入力の 1 層ぶん）
     kernel void gated_activation(device float *gate [[buffer(0)]],
@@ -1579,6 +1646,495 @@ enum GGUFMetalSource {
             value *= up[a.inOffset + index];
         }
         gate[gid] = value;
+    }
+
+    // ---- 専門家の混合（MoE。llama.cpp の build_moe_ffn と同じ計算。CPU は GGUFExperts） ----
+    // 振り分け（moe_route）→ 専門家ごとに選んだトークンを集める（moe_plan）→ 専門家の gate・up（moe_gate_up）→ down（moe_down）
+    // → 重み付きで足す（moe_combine）。どれも GPU の中で続けて計算する（選んだ専門家を CPU に戻さない）
+    #define MOE_MAX_EXPERTS 1024u
+    #define MOE_MAX_USED 32u
+    #define MOE_MAX_GROUPS 64u
+    #define MOE_ROWS 2u
+    #define MOE_TOKENS 4u
+    #define MOE_NONE -3.0e38f
+
+    // threadgroup のスレッド全部で、いちばん大きい値の位置（同じ値なら番号の小さいほう）
+    inline uint group_argmax(float v, uint index, threadgroup float *values, threadgroup uint *indices, uint lane, uint simd,
+                             uint simds) {
+        float top = simd_max(v);
+        uint first = simd_min(v == top ? index : 0xFFFFFFFFu);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0u) {
+            values[simd] = top;
+            indices[simd] = first;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float best = values[0];
+        uint chosen = indices[0];
+        for (uint i = 1u; i < simds; i++) {
+            if (values[i] > best || (values[i] == best && indices[i] < chosen)) {
+                best = values[i];
+                chosen = indices[i];
+            }
+        }
+        return chosen;
+    }
+
+    // 振り分け: threadgroup 1 つで 1 トークン。logits[t][E]（+ 振り分けのバイアス）→ 確率 → 選ぶ値（+ 選ぶためのバイアス）
+    // → 組を選ぶ → 上位 k 個 → 重みの仕上げ。ids[t][k]・weights[t][k] に書く。
+    // Args: rows = E、size = k、heads = 確率の出し方（0 softmax・1 sigmoid・2 そのまま（あとで選んだ重みを softmax）・3 √softplus）、
+    //       kvHeads = 組の数、pairs = 使う組の数、flags: 1 振り分けのバイアス・2 選ぶためのバイアス・4 合計で割る、scale = 倍率（0・1 は掛けない）
+    kernel void moe_route(device const float *logits [[buffer(0)]],
+                          device const float *routerBias [[buffer(1)]],
+                          device const float *selectionBias [[buffer(2)]],
+                          device uint *ids [[buffer(3)]],
+                          device float *weights [[buffer(4)]],
+                          constant Args &a [[buffer(5)]],
+                          uint t [[threadgroup_position_in_grid]],
+                          uint tid [[thread_position_in_threadgroup]],
+                          uint threads [[threads_per_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]],
+                          uint simd [[simdgroup_index_in_threadgroup]],
+                          uint simds [[simdgroups_per_threadgroup]]) {
+        threadgroup float probs[MOE_MAX_EXPERTS];
+        threadgroup float choice[MOE_MAX_EXPERTS];
+        threadgroup float shared[32];
+        threadgroup uint sharedIndex[32];
+        threadgroup float groupScore[MOE_MAX_GROUPS];
+        threadgroup uint keep[MOE_MAX_GROUPS];
+        threadgroup uint chosenId[MOE_MAX_USED];
+        threadgroup float chosenWeight[MOE_MAX_USED];
+        uint count = a.rows;
+        uint k = min(a.size, MOE_MAX_USED);
+        uint gating = a.heads;
+        device const float *row = logits + t * count;
+        float peak = MOE_NONE;
+        for (uint e = tid; e < count; e += threads) {
+            float v = row[e] + (((a.flags & 1u) != 0u) ? routerBias[e] : 0.0f);
+            probs[e] = v;
+            peak = max(peak, v);
+        }
+        if (gating == 0u) {
+            peak = group_max(peak, shared, lane, simd, simds);
+            float total = 0.0f;
+            for (uint e = tid; e < count; e += threads) {
+                float p = exp(probs[e] - peak);
+                probs[e] = p;
+                total += p;
+            }
+            total = group_sum(total, shared, lane, simd, simds);
+            for (uint e = tid; e < count; e += threads) { probs[e] /= total; }
+        } else if (gating == 1u) {
+            for (uint e = tid; e < count; e += threads) { probs[e] = 1.0f / (1.0f + exp(-probs[e])); }
+        } else if (gating == 3u) {
+            for (uint e = tid; e < count; e += threads) {
+                float v = probs[e];
+                probs[e] = sqrt(v > 20.0f ? v : log(1.0f + exp(v)));
+            }
+        }
+        for (uint e = tid; e < count; e += threads) {
+            choice[e] = probs[e] + (((a.flags & 2u) != 0u) ? selectionBias[e] : 0.0f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // 組: 組ごとの上位 2 つの合計で、使う組を選ぶ（ほかの組の専門家は選ばない）
+        uint groups = min(a.kvHeads, MOE_MAX_GROUPS);
+        if (groups > 1u) {
+            uint size = count / groups;
+            if (tid < groups) {
+                float first = MOE_NONE, second = MOE_NONE;
+                for (uint i = 0u; i < size; i++) {
+                    float v = choice[tid * size + i];
+                    if (v > first) {
+                        second = first;
+                        first = v;
+                    } else if (v > second) {
+                        second = v;
+                    }
+                }
+                groupScore[tid] = size > 1u ? first + second : first;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) {
+                // 上位 pairs 個の組に印を付ける（同じ値なら番号の小さい組）
+                for (uint g = 0u; g < groups; g++) { keep[g] = 0u; }
+                uint used = min(a.pairs, groups);
+                for (uint j = 0u; j < used; j++) {
+                    uint best = 0xFFFFFFFFu;
+                    for (uint g = 0u; g < groups; g++) {
+                        if (keep[g] == 0u && (best == 0xFFFFFFFFu || groupScore[g] > groupScore[best])) { best = g; }
+                    }
+                    if (best != 0xFFFFFFFFu) { keep[best] = 1u; }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint e = tid; e < count; e += threads) {
+                if (keep[e / size] == 0u) { choice[e] = MOE_NONE; }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        // 上位 k 個
+        for (uint j = 0u; j < k; j++) {
+            float best = -3.4e38f;
+            uint index = 0xFFFFFFFFu;
+            for (uint e = tid; e < count; e += threads) {
+                float v = choice[e];
+                if (v > best) {
+                    best = v;
+                    index = e;
+                }
+            }
+            uint chosen = group_argmax(best, index, shared, sharedIndex, lane, simd, simds);
+            if (tid == 0u) {
+                uint e = chosen == 0xFFFFFFFFu ? 0u : chosen;
+                chosenId[j] = e;
+                chosenWeight[j] = probs[e];
+                choice[e] = -3.4e38f;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (tid != 0u) { return; }
+        if (gating == 2u) {
+            float top = MOE_NONE;
+            for (uint j = 0u; j < k; j++) { top = max(top, chosenWeight[j]); }
+            float total = 0.0f;
+            for (uint j = 0u; j < k; j++) {
+                chosenWeight[j] = exp(chosenWeight[j] - top);
+                total += chosenWeight[j];
+            }
+            for (uint j = 0u; j < k; j++) { chosenWeight[j] /= total; }
+        }
+        if ((a.flags & 4u) != 0u) {
+            float total = 0.0f;
+            for (uint j = 0u; j < k; j++) { total += chosenWeight[j]; }
+            total = max(total, 6.103515625e-5f);
+            for (uint j = 0u; j < k; j++) { chosenWeight[j] /= total; }
+        }
+        float scale = (a.scale != 0.0f && a.scale != 1.0f) ? a.scale : 1.0f;
+        for (uint j = 0u; j < k; j++) {
+            ids[t * a.size + j] = chosenId[j];
+            weights[t * a.size + j] = chosenWeight[j] * scale;
+        }
+    }
+
+    // 専門家ごとに、その専門家を選んだ（トークン, 何番目）を集める（threadgroup 1 つ）。plan:
+    // [0] = 使う専門家の数 A、[1 + i] = i 番目の専門家、[1 + E + i] = その最初の位置、[1 + 2E + i] = 数、
+    // [1 + 3E + j] = t × k + s（専門家の番号の順。同じ専門家ならトークンの順）。Args: rows = E、count = トークン数 × k
+    kernel void moe_plan(device const uint *ids [[buffer(0)]],
+                         device uint *plan [[buffer(1)]],
+                         constant Args &a [[buffer(2)]],
+                         uint tid [[thread_position_in_threadgroup]],
+                         uint threads [[threads_per_threadgroup]]) {
+        threadgroup uint counts[MOE_MAX_EXPERTS];
+        uint count = a.rows, total = a.count;
+        for (uint e = tid; e < count; e += threads) {
+            uint c = 0u;
+            for (uint j = 0u; j < total; j++) { c += ids[j] == e ? 1u : 0u; }
+            counts[e] = c;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            uint active = 0u, offset = 0u;
+            for (uint e = 0u; e < count; e++) {
+                uint c = counts[e];
+                if (c > 0u) {
+                    plan[1u + active] = e;
+                    plan[1u + count + active] = offset;
+                    plan[1u + 2u * count + active] = c;
+                    active++;
+                }
+                counts[e] = offset;
+                offset += c;
+            }
+            plan[0] = active;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint e = tid; e < count; e += threads) {
+            uint position = counts[e];
+            for (uint j = 0u; j < total; j++) {
+                if (ids[j] == e) {
+                    plan[1u + 3u * count + position] = j;
+                    position++;
+                }
+            }
+        }
+    }
+
+    // 専門家の重み（FMT: 0 = Float32、8 = 8 ビット（行ごとの倍率 scales）、4・5 = 4・5 ビットの組）を、16 個（1 単位）ずつ読む
+    struct ExpertMatrix {
+        device const uchar *data;
+        device const half2 *params;
+        device const uint *high;
+        device const float *scales;
+    };
+
+    // 1 単位の重みを Float にしたもの（値 = p.x × w + p.y。8 ビット・Float32 は p = (1, 0)）
+    struct ExpertUnit {
+        float4 w0;
+        float4 w1;
+        float4 w2;
+        float4 w3;
+        float2 p;
+    };
+
+    template <uint FMT>
+    inline ExpertUnit load_unit(ExpertMatrix m, uint row, uint unit, uint units) {
+        ExpertUnit u;
+        if (FMT == 4u || FMT == 5u) {
+            uint groups = units >> 1u;
+            uint b = row * groups + (unit >> 1u);
+            uint part = unit & 1u;
+            uint2 q = ((device const uint2 *)m.data)[b * 2u + part];
+            u.w0 = nibbles4(q.x, 0u);
+            u.w1 = nibbles4(q.x, 16u);
+            u.w2 = nibbles4(q.y, 0u);
+            u.w3 = nibbles4(q.y, 16u);
+            if (FMT == 5u) {
+                uint bits = m.high[b] >> (part * 16u);
+                u.w0 += high4(bits, 0u);
+                u.w1 += high4(bits, 4u);
+                u.w2 += high4(bits, 8u);
+                u.w3 += high4(bits, 12u);
+            }
+            u.p = float2(m.params[b]);
+        } else if (FMT == 8u) {
+            uint4 q = ((device const uint4 *)m.data)[row * units + unit];
+            u.w0 = float4(as_type<char4>(q.x));
+            u.w1 = float4(as_type<char4>(q.y));
+            u.w2 = float4(as_type<char4>(q.z));
+            u.w3 = float4(as_type<char4>(q.w));
+            u.p = float2(1.0f, 0.0f);
+        } else {
+            device const packed_float4 *w = (device const packed_float4 *)m.data + (row * units + unit) * 4u;
+            u.w0 = float4(w[0]);
+            u.w1 = float4(w[1]);
+            u.w2 = float4(w[2]);
+            u.w3 = float4(w[3]);
+            u.p = float2(1.0f, 0.0f);
+        }
+        return u;
+    }
+
+    inline float unit_dot(ExpertUnit u, float4 x0, float4 x1, float4 x2, float4 x3, float xs) {
+        return u.p.x * (dot(u.w0, x0) + dot(u.w1, x1) + dot(u.w2, x2) + dot(u.w3, x3)) + u.p.y * xs;
+    }
+
+    template <uint FMT>
+    inline float row_scale(ExpertMatrix m, uint row) { return FMT == 8u ? m.scales[row] : 1.0f; }
+
+    // 専門家の FFN の活性化 act(g) × u（flags: 8 GELU・16 ReLU・32 gpt-oss、ほかは SiLU。limit > 0 なら SiLU を抑える）
+    inline float expert_activation(float g, float u, uint flags, float limit) {
+        if ((flags & 8u) != 0u) { return gelu(g) * u; }
+        if ((flags & 16u) != 0u) { return max(g, 0.0f) * u; }
+        if ((flags & 32u) != 0u) {
+            float x = min(g, 7.0f);
+            float y = clamp(u, -7.0f, 7.0f);
+            return x / (1.0f + exp(-1.702f * x)) * (y + 1.0f);
+        }
+        if (limit > 0.0f) { return min(silu(g), limit) * clamp(u, -limit, limit); }
+        return silu(g) * u;
+    }
+
+    // 専門家の gate・up: h[t × k + s][r] = act(gate_e[r] · x_t) × (up_e[r] · x_t)。
+    // threadgroup の x = 行の組（SIMD グループ 1 つで MOE_ROWS 行）、y = plan の中の専門家（使う専門家の数より後ろは何もしない）。
+    // その専門家を選んだトークンを MOE_TOKENS 個ずつ、重みを 1 回 Float にして計算する。
+    // Args: rows = ff、columns = d、size = k、kvHeads = E、total = 専門家 1 つの行の数（gate と up がまとまっていれば 2ff）、
+    //       start = up の行のずれ（まとまっていれば ff）、inOffset・inStride = 入力、epsilon = SiLU の上限、
+    //       flags: 8 GELU・16 ReLU・32 gpt-oss・64 重みを入力に掛ける・128 gate のバイアス・256 up のバイアス
+    template <uint FMT>
+    kernel void moe_gate_up(device const uchar *gateData [[buffer(0)]],
+                            device const half2 *gateParams [[buffer(1)]],
+                            device const uint *gateHigh [[buffer(2)]],
+                            device const float *gateScales [[buffer(3)]],
+                            device const uchar *upData [[buffer(4)]],
+                            device const half2 *upParams [[buffer(5)]],
+                            device const uint *upHigh [[buffer(6)]],
+                            device const float *upScales [[buffer(7)]],
+                            device const float *input [[buffer(8)]],
+                            device float *output [[buffer(9)]],
+                            device const uint *plan [[buffer(10)]],
+                            device const float *weights [[buffer(11)]],
+                            device const float *gateBias [[buffer(12)]],
+                            device const float *upBias [[buffer(13)]],
+                            constant Args &a [[buffer(14)]],
+                            uint2 group [[threadgroup_position_in_grid]],
+                            uint simd [[simdgroup_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+        uint count = a.kvHeads;
+        if (group.y >= plan[0]) { return; }
+        uint expert = plan[1u + group.y];
+        uint first = plan[1u + count + group.y];
+        uint members = plan[1u + 2u * count + group.y];
+        uint r0 = (group.x * SIMD_GROUPS + simd) * MOE_ROWS;
+        if (r0 >= a.rows) { return; }
+        uint rows = min(MOE_ROWS, a.rows - r0);
+        uint units = a.columns >> 4u;
+        ExpertMatrix gm = { gateData, gateParams, gateHigh, gateScales };
+        ExpertMatrix um = { upData, upParams, upHigh, upScales };
+        uint gateRow = expert * a.total + r0;
+        uint upRow = expert * a.total + a.start + r0;
+        device const uint *entries = plan + 1u + 3u * count + first;
+        for (uint c = 0u; c < members; c += MOE_TOKENS) {
+            uint n = min(MOE_TOKENS, members - c);
+            float g[MOE_ROWS][MOE_TOKENS];
+            float u[MOE_ROWS][MOE_TOKENS];
+            for (uint r = 0u; r < MOE_ROWS; r++) {
+                for (uint j = 0u; j < MOE_TOKENS; j++) {
+                    g[r][j] = 0.0f;
+                    u[r][j] = 0.0f;
+                }
+            }
+            for (uint unit = lane; unit < units; unit += 32u) {
+                ExpertUnit gu[MOE_ROWS];
+                ExpertUnit uu[MOE_ROWS];
+                for (uint r = 0u; r < MOE_ROWS; r++) {
+                    gu[r] = load_unit<FMT>(gm, gateRow + min(r, rows - 1u), unit, units);
+                    uu[r] = load_unit<FMT>(um, upRow + min(r, rows - 1u), unit, units);
+                }
+                for (uint j = 0u; j < MOE_TOKENS; j++) {
+                    uint token = entries[c + min(j, n - 1u)] / a.size;
+                    device const packed_float4 *x = (device const packed_float4 *)(input + a.inOffset + token * a.inStride) + unit * 4u;
+                    float4 x0 = float4(x[0]);
+                    float4 x1 = float4(x[1]);
+                    float4 x2 = float4(x[2]);
+                    float4 x3 = float4(x[3]);
+                    float xs = sum4(x0 + x1 + x2 + x3);
+                    for (uint r = 0u; r < MOE_ROWS; r++) {
+                        g[r][j] += unit_dot(gu[r], x0, x1, x2, x3, xs);
+                        u[r][j] += unit_dot(uu[r], x0, x1, x2, x3, xs);
+                    }
+                }
+            }
+            for (uint r = 0u; r < MOE_ROWS; r++) {
+                float gs = row_scale<FMT>(gm, gateRow + min(r, rows - 1u));
+                float us = row_scale<FMT>(um, upRow + min(r, rows - 1u));
+                for (uint j = 0u; j < MOE_TOKENS; j++) {
+                    float gate = simd_sum(g[r][j]) * gs;
+                    float up = simd_sum(u[r][j]) * us;
+                    if (lane == 0u && r < rows && j < n) {
+                        uint entry = entries[c + j];
+                        if ((a.flags & 64u) != 0u) {
+                            float w = weights[entry];
+                            gate *= w;
+                            up *= w;
+                        }
+                        if ((a.flags & 128u) != 0u) { gate += gateBias[expert * a.rows + r0 + r]; }
+                        if ((a.flags & 256u) != 0u) { up += upBias[expert * a.rows + r0 + r]; }
+                        output[entry * a.rows + r0 + r] = expert_activation(gate, up, a.flags, a.epsilon);
+                    }
+                }
+            }
+        }
+    }
+
+    typedef decltype(moe_gate_up<0>) moe_gate_up_t;
+    template [[host_name("moe_gate_up_f32")]] kernel moe_gate_up_t moe_gate_up<0>;
+    template [[host_name("moe_gate_up_q8")]] kernel moe_gate_up_t moe_gate_up<8>;
+    template [[host_name("moe_gate_up_q4")]] kernel moe_gate_up_t moe_gate_up<4>;
+    template [[host_name("moe_gate_up_q5")]] kernel moe_gate_up_t moe_gate_up<5>;
+
+    // 専門家の down: y[t × k + s][r] = down_e[r] · h[t × k + s]（+ 専門家ごとのバイアス）。threadgroup の並びは moe_gate_up と同じ。
+    // Args: rows = d、columns = ff、kvHeads = E、flags: 512 バイアス
+    template <uint FMT>
+    kernel void moe_down(device const uchar *data [[buffer(0)]],
+                         device const half2 *params [[buffer(1)]],
+                         device const uint *high [[buffer(2)]],
+                         device const float *scales [[buffer(3)]],
+                         device const float *input [[buffer(4)]],
+                         device float *output [[buffer(5)]],
+                         device const uint *plan [[buffer(6)]],
+                         device const float *bias [[buffer(7)]],
+                         constant Args &a [[buffer(8)]],
+                         uint2 group [[threadgroup_position_in_grid]],
+                         uint simd [[simdgroup_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+        uint count = a.kvHeads;
+        if (group.y >= plan[0]) { return; }
+        uint expert = plan[1u + group.y];
+        uint first = plan[1u + count + group.y];
+        uint members = plan[1u + 2u * count + group.y];
+        uint r0 = (group.x * SIMD_GROUPS + simd) * MOE_ROWS;
+        if (r0 >= a.rows) { return; }
+        uint rows = min(MOE_ROWS, a.rows - r0);
+        uint units = a.columns >> 4u;
+        ExpertMatrix m = { data, params, high, scales };
+        uint row0 = expert * a.rows + r0;
+        device const uint *entries = plan + 1u + 3u * count + first;
+        for (uint c = 0u; c < members; c += MOE_TOKENS) {
+            uint n = min(MOE_TOKENS, members - c);
+            float acc[MOE_ROWS][MOE_TOKENS];
+            for (uint r = 0u; r < MOE_ROWS; r++) {
+                for (uint j = 0u; j < MOE_TOKENS; j++) { acc[r][j] = 0.0f; }
+            }
+            for (uint unit = lane; unit < units; unit += 32u) {
+                ExpertUnit w[MOE_ROWS];
+                for (uint r = 0u; r < MOE_ROWS; r++) { w[r] = load_unit<FMT>(m, row0 + min(r, rows - 1u), unit, units); }
+                for (uint j = 0u; j < MOE_TOKENS; j++) {
+                    uint entry = entries[c + min(j, n - 1u)];
+                    device const packed_float4 *x = (device const packed_float4 *)(input + entry * a.columns) + unit * 4u;
+                    float4 x0 = float4(x[0]);
+                    float4 x1 = float4(x[1]);
+                    float4 x2 = float4(x[2]);
+                    float4 x3 = float4(x[3]);
+                    float xs = sum4(x0 + x1 + x2 + x3);
+                    for (uint r = 0u; r < MOE_ROWS; r++) { acc[r][j] += unit_dot(w[r], x0, x1, x2, x3, xs); }
+                }
+            }
+            for (uint r = 0u; r < MOE_ROWS; r++) {
+                float scale = row_scale<FMT>(m, row0 + min(r, rows - 1u));
+                for (uint j = 0u; j < MOE_TOKENS; j++) {
+                    float sum = simd_sum(acc[r][j]) * scale;
+                    if (lane == 0u && r < rows && j < n) {
+                        if ((a.flags & 512u) != 0u) { sum += bias[expert * a.rows + r0 + r]; }
+                        output[entries[c + j] * a.rows + r0 + r] = sum;
+                    }
+                }
+            }
+        }
+    }
+
+    typedef decltype(moe_down<0>) moe_down_t;
+    template [[host_name("moe_down_f32")]] kernel moe_down_t moe_down<0>;
+    template [[host_name("moe_down_q8")]] kernel moe_down_t moe_down<8>;
+    template [[host_name("moe_down_q4")]] kernel moe_down_t moe_down<4>;
+    template [[host_name("moe_down_q5")]] kernel moe_down_t moe_down<5>;
+
+    // out[t][r] = (flags 1024 なら out[t][r] +) Σ_s w[t][s] × y[t × k + s][r]（flags 64 = 重みは入力に掛けたので 1）。
+    // gid.x = r、gid.y = t。Args: count = トークン数、size = k、columns = d
+    kernel void moe_combine(device const float *y [[buffer(0)]],
+                            device const float *weights [[buffer(1)]],
+                            device float *out [[buffer(2)]],
+                            constant Args &a [[buffer(3)]],
+                            uint2 gid [[thread_position_in_grid]]) {
+        if (gid.x >= a.columns || gid.y >= a.count) { return; }
+        float sum = 0.0f;
+        for (uint s = 0u; s < a.size; s++) {
+            uint entry = gid.y * a.size + s;
+            float w = ((a.flags & 64u) != 0u) ? 1.0f : weights[entry];
+            sum += w * y[entry * a.columns + gid.x];
+        }
+        uint index = gid.y * a.columns + gid.x;
+        out[index] = (((a.flags & 1024u) != 0u) ? out[index] : 0.0f) + sum;
+    }
+
+    // 共通の専門家の出力 out[t] に sigmoid(gate · x_t) を掛ける（Qwen2-MoE。threadgroup 1 つで 1 トークン）。
+    // Args: columns = d、inOffset・inStride = 入力
+    kernel void moe_shared_gate(device const float *input [[buffer(0)]],
+                                device const float *gate [[buffer(1)]],
+                                device float *out [[buffer(2)]],
+                                constant Args &a [[buffer(3)]],
+                                uint t [[threadgroup_position_in_grid]],
+                                uint tid [[thread_position_in_threadgroup]],
+                                uint threads [[threads_per_threadgroup]],
+                                uint lane [[thread_index_in_simdgroup]],
+                                uint simd [[simdgroup_index_in_threadgroup]],
+                                uint simds [[simdgroups_per_threadgroup]]) {
+        threadgroup float shared[32];
+        device const float *x = input + a.inOffset + t * a.inStride;
+        float sum = 0.0f;
+        for (uint i = tid; i < a.columns; i += threads) { sum += gate[i] * x[i]; }
+        sum = group_sum(sum, shared, lane, simd, simds);
+        float s = 1.0f / (1.0f + exp(-sum));
+        for (uint i = tid; i < a.columns; i += threads) { out[t * a.columns + i] *= s; }
     }
     """
 

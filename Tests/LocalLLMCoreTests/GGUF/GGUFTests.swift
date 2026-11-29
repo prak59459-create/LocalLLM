@@ -80,7 +80,11 @@ final class GGUFModelTests: XCTestCase {
         "phi2", "gpt2", "starcoder", "starcoder2", "stablelm", "stablelm-par", "gptneox", "gptneox-seq", "falcon",
         "falcon-40b", "codeshell", "orion", "nemotron", "jais2", "command-r", "cohere2", "chatglm", "glm4",
         "llama-yarn", "llama-linear", "gemma4", "lfm2", "qwen35", "qwen3moe", "qwen2moe", "olmoe", "granitemoe",
-    ]
+    ] + moeFamilies
+    /// あとから足した専門家の混合（MoE）の構造
+    static let moeFamilies = ["llama-moe", "qwen3vlmoe", "deepseek", "bailingmoe", "ernie4_5-moe", "glm4moe", "dots1", "hunyuan-moe",
+                              "minimax-m2", "smallthinker", "smallthinker-swa", "lfm2moe", "qwen35moe", "bailingmoe2", "exaone-moe",
+                              "hy_v3", "mellum", "mellum-swa", "afmoe", "gpt-oss", "flint"]
     static var allFamilies: [String] { families + moreFamilies }
 
     // llama.cpp の正解は Float32 の KV キャッシュで計算してあるので、読み込みの入口が GPU 用を作るテスト（Mac）も、

@@ -4,7 +4,7 @@ import Accelerate
 #endif
 
 /// MiniGPT 用の行列演算（行優先）。
-/// iPad では Accelerate の BLAS（cblas_sgemm）を使う。Linux のテストでは同じ計算を素朴なループで行う。
+/// iPad では Accelerate の vDSP（MiniMatrix。非推奨の古い CBLAS は使わない）を使う。Linux のテストでは同じ計算を素朴なループで行う。
 enum MiniMath {
     /// C = alpha · op(A) · op(B) + beta · C
     /// - op(A) は M×K、op(B) は K×N、C は M×N（すべて行優先、lda / ldb / ldc は行の長さ）
@@ -13,11 +13,8 @@ enum MiniMath {
                      beta: Float, c: UnsafeMutablePointer<Float>, ldc: Int) {
         guard m > 0, n > 0 else { return }
         #if canImport(Accelerate)
-        cblas_sgemm(CblasRowMajor,
-                    transA ? CblasTrans : CblasNoTrans,
-                    transB ? CblasTrans : CblasNoTrans,
-                    Int32(m), Int32(n), Int32(k), alpha,
-                    a, Int32(lda), b, Int32(ldb), beta, c, Int32(ldc))
+        MiniMatrix.gemm(transA: transA, transB: transB, m: m, n: n, k: k, alpha: alpha, a: a, lda: lda, b: b, ldb: ldb,
+                        beta: beta, c: c, ldc: ldc)
         #else
         naiveGemm(transA: transA, transB: transB, m: m, n: n, k: k, alpha: alpha,
                   a: a, lda: lda, b: b, ldb: ldb, beta: beta, c: c, ldc: ldc)

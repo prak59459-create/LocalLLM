@@ -20,7 +20,8 @@ enum GGUFGroupQuant {
         switch type {
         case .q4_0, .q4_1, .q4_K, .iq4_NL, .iq4_XS, .q3_K, .q2_K, .iq3_S, .iq3_XXS, .iq2_XXS, .iq2_XS, .iq2_S:
             return .q4Groups
-        case .q5_0, .q5_1, .q5_K:
+        // MXFP4 は 4 ビットでも等間隔でないので、5 ビットの組にする（組ごとの倍率と下限で、ほぼ元の値になる）
+        case .q5_0, .q5_1, .q5_K, .mxfp4:
             return .q5Groups
         default:
             return nil
@@ -276,31 +277,32 @@ enum GGUFGroupQuant {
                                            width: vImagePixelCount(blockGroups * 2), rowBytes: blockGroups * 4)
                 var target = vImage_Buffer(data: params, height: 1, width: vImagePixelCount(blockGroups * 2), rowBytes: blockGroups * 8)
                 vImageConvert_Planar16FtoPlanarF(&source, &target, vImage_Flags(kvImageNoFlags))
-                cblas_scopy(Int32(blockGroups), params, 2, scales, 1)
-                cblas_scopy(Int32(blockGroups), params + 1, 2, minimums, 1)
+                MiniMatrix.copy(params, stride: 2, into: scales, stride: 1, count: blockGroups)
+                MiniMatrix.copy(params + 1, stride: 2, into: minimums, stride: 1, count: blockGroups)
                 for n in 0..<count {
                     let x = input + n * columns
                     let y = output + n * stride + row
                     // 組ごとの Σ x
-                    cblas_sgemv(CblasRowMajor, CblasNoTrans, Int32(groups), 32, 1, x, 32, one, 1, 0, sums, 1)
+                    MiniMatrix.gemv(x, rows: groups, columns: 32, x: one, into: sums)
                     // x偶、x奇 − 16 × x偶（5 ビットなら x奇も）を行の数だけ並べる
-                    cblas_scopy(Int32(halfColumns), x, 2, evenTiles, 1)
+                    MiniMatrix.copy(x, stride: 2, into: evenTiles, stride: 1, count: halfColumns)
                     vDSP_vsma(evenTiles, 1, &minusSixteen, x + 1, 2, oddTiles, 1, vDSP_Length(halfColumns))
                     tile(evenTiles, length: halfColumns, rows: rows)
                     tile(oddTiles, length: halfColumns, rows: rows)
                     vDSP_vmma(bytes, 1, evenTiles, 1, high, 1, oddTiles, 1, products, 1, vDSP_Length(pairs))
                     if five {
-                        cblas_scopy(Int32(halfColumns), x + 1, 2, plainOddTiles, 1)
+                        MiniMatrix.copy(x + 1, stride: 2, into: plainOddTiles, stride: 1, count: halfColumns)
                         tile(plainOddTiles, length: halfColumns, rows: rows)
                         vDSP_vmma(fifthEven, 1, evenTiles, 1, fifthOdd, 1, plainOddTiles, 1, products2, 1, vDSP_Length(pairs))
                         vDSP_vadd(products, 1, products2, 1, products, 1, vDSP_Length(pairs))
                     }
                     // 組ごとの Σ q·x（1 つの組は 16 バイト = 32 個）
-                    cblas_sgemv(CblasRowMajor, CblasNoTrans, Int32(blockGroups), 16, 1, products, 16, one, 1, 0, dots, 1)
-                    // y = 下限 · Σ x + (倍率 ⊙ Σ q·x) の行ごとの和
-                    cblas_sgemv(CblasRowMajor, CblasNoTrans, Int32(rows), Int32(groups), 1, minimums, Int32(groups), sums, 1, 0, y, 1)
+                    MiniMatrix.gemv(products, rows: blockGroups, columns: 16, x: one, into: dots)
+                    // y = 下限 · Σ x + (倍率 ⊙ Σ q·x) の行ごとの和（dots は使い終わったので、2 つ目の和の置き場所にする）
+                    MiniMatrix.gemv(minimums, rows: rows, columns: groups, x: sums, into: y)
                     vDSP_vmul(scales, 1, dots, 1, scaledDots, 1, vDSP_Length(blockGroups))
-                    cblas_sgemv(CblasRowMajor, CblasNoTrans, Int32(rows), Int32(groups), 1, scaledDots, Int32(groups), one, 1, 1, y, 1)
+                    MiniMatrix.gemv(scaledDots, rows: rows, columns: groups, x: one, into: dots)
+                    vDSP_vadd(y, 1, dots, 1, y, 1, vDSP_Length(rows))
                 }
                 row += rows
             }

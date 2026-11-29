@@ -182,8 +182,42 @@ final class GGUFMetalTests: XCTestCase {
     }
 
     /// ほかの構造も、GPU と CPU で同じ logits になる（CPU は llama.cpp と一致することを GGUFModelTests で確かめている）
-    /// GPU ではまだ計算しない構造（MoE）
-    static let cpuOnlyFamilies: Set<String> = ["qwen3moe", "qwen2moe", "olmoe", "granitemoe"]
+    /// GPU ではまだ計算しない構造（いまは無い。MoE も GPU で計算する）
+    static let cpuOnlyFamilies: Set<String> = []
+
+    /// 専門家の混合（MoE）を GPU で計算しても、CPU と同じ logits になる（4・5・8 ビット・Float32、1 トークンずつ・まとめて・
+    /// 8 個を超えるまとめ）。専門家の数を変えても同じ
+    func testExpertsMatchCPU() throws {
+        try requireDevice()
+        var failures: [String] = []
+        let families = ["qwen3moe", "qwen2moe", "olmoe", "granitemoe"] + GGUFModelTests.moeFamilies
+        for storage in [nil, GGUFMatrix.Storage.int8Rows, .q4Groups, .q5Groups] as [GGUFMatrix.Storage?] {
+            for family in families {
+                let file = try convert(family, compact: storage != nil, groups: storage == .int8Rows ? nil : storage)
+                defer { try? FileManager.default.removeItem(at: file) }
+                let store = try GGUFWeightStore(url: file)
+                let gpu = try GGUFMetalModel(store: store)
+                let cpu = try GGUFModel(store: store)
+                let tokens = try reference(family).tokens
+                var worst: Float = 0
+                for token in tokens.prefix(5) {
+                    worst = max(worst, GGUFModelFactory.relativeDifference(try gpu.evaluate([token]), try cpu.evaluate([token])))
+                }
+                let rest = Array(tokens.dropFirst(5))
+                let batched = GGUFModelFactory.relativeDifference(try gpu.evaluate(rest, batch: 64), try cpu.evaluate(rest, batch: 64))
+                // 使う専門家の数を変える（1 つだけ）
+                gpu.releaseCache()
+                cpu.releaseCache()
+                gpu.expertsUsedOverride = 1
+                cpu.expertsUsedOverride = 1
+                let fewer = GGUFModelFactory.relativeDifference(try gpu.evaluate(tokens, batch: 6), try cpu.evaluate(tokens, batch: 6))
+                let label = "\(family) \(storage.map { "\($0)" } ?? "float32")"
+                print("GGUF Metal experts \(label): relative difference from CPU \(worst), batched \(batched), one expert \(fewer)")
+                if worst > 0.002 || batched > 0.002 || fewer > 0.002 { failures.append("\(label): \(worst) / \(batched) / \(fewer)") }
+            }
+        }
+        XCTAssertEqual(failures, [])
+    }
 
     /// Gated DeltaNet（Qwen3.5）の状態は巻き戻せないので、巻き戻すと写しておいた状態から読み直す。
     /// 巻き戻して読み直しても、KV キャッシュを手放しても、CPU と同じ logits になる（1 トークンずつ・まとめて・まとめての途中から）
@@ -283,6 +317,7 @@ final class GGUFMetalTests: XCTestCase {
         GGUFMetalModel.halfPrecisionCache = true
         // Gemma 4 E2B は大きいので、速さを測る専用の流れ（.github/workflows/bench.yml）だけで取ってくる
         let names = ["smollm2-135m-q4_k_m", "smollm2-135m-q8_0", "qwen2.5-0.5b-q4_k_m", "qwen2.5-1.5b-q4_k_m", "qwen3.5-0.8b-q4_k_m",
+                     "granite-3.1-1b-a400m-q4_k_m",
                      "gemma-4-e2b-q4_0"]
         var checked = 0
         defer { print("GGUF Metal real models checked: \(checked)") }

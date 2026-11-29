@@ -97,6 +97,8 @@ enum GGUFNaming {
         if name.contains("mmproj") || name.contains("imatrix") { return false }
         // 先読みの補助モデル（MTP / ドラフト）は、単体の会話モデルではない
         if name.hasPrefix("mtp-") || name.contains("-draft") { return false }
+        // PowerInfer 用のファイル（"….powerinfer.gguf"）は、専門家の重みの並びが llama.cpp と違って読めない
+        if name.contains(".powerinfer.") { return false }
         return name.range(of: #"-\d{5}-of-\d{5}\.gguf$"#, options: .regularExpression) == nil
     }
 

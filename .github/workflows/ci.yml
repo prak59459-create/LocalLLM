@@ -91,12 +91,15 @@ jobs:
           # Gated DeltaNet（Qwen3.5）の Accelerate の経路を確かめる
           curl -sSfL --retry 3 -o "$RUNNER_TEMP/gguf/Qwen3.5-0.8B-Q4_K_M.gguf" \
             "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q4_K_M.gguf"
+          # MoE（専門家の混合）を本物のモデルで、CPU と GPU の両方で確かめて、速さも測る
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/gguf/granite-3.1-1b-a400m-q4_k_m.gguf" \
+            "https://huggingface.co/lmstudio-community/granite-3.1-1b-a400m-instruct-GGUF/resolve/main/granite-3.1-1b-a400m-instruct-Q4_K_M.gguf"
           ls -la "$RUNNER_TEMP/gguf"
 
       - name: Test
         env:
           LOCALLLM_GGUF_MODELS: ${{ runner.temp }}/gguf
-        run: swift test --filter "GGUF|DPMSolver|CLIPText|ImageRepoLayout|VideoFrames|SpeechText|Generation|Sampler|Logits|ZipArchive|SplitModel|Workspace|TextDiff|Roadmap|SyntaxHighlighter|AppUpdater|SHA1|GitHubSource|PackageManifest|UpdateDiff|PackageScanner|AgentContext|MemoryBudget|MemoryTrend|MemoryRecovery|SlimTool|SplitParts|TokenizerSynthesizer|Tool|JSONValue|MCP|ContextResizer|ProtoWire|HalfAndBlob|RopeTable"
+        run: swift test --filter "GGUF|MiniMath|MiniGPT|DPMSolver|CLIPText|ImageRepoLayout|VideoFrames|SpeechText|Generation|Sampler|Logits|ZipArchive|SplitModel|Workspace|TextDiff|Roadmap|SyntaxHighlighter|AppUpdater|SHA1|GitHubSource|PackageManifest|UpdateDiff|PackageScanner|AgentContext|MemoryBudget|MemoryTrend|MemoryRecovery|SlimTool|SplitParts|TokenizerSynthesizer|Tool|JSONValue|MCP|ContextResizer|ProtoWire|HalfAndBlob|RopeTable"
 
       # コンテキスト長を変えた本物のモデルを Core ML で読み込んで、元の長さを超えた位置で推論できるか確かめる
       - name: Download models for the Core ML end-to-end test
@@ -118,6 +121,72 @@ jobs:
         env:
           LOCALLLM_COREML_MODELS: ${{ runner.temp }}/models
         run: swift test --filter ContextResizeCoreMLTests
+
+  # iPad の Swift Playgrounds は新しいコンパイラと SDK でビルドするので、いちばん新しい Xcode でも確かめる。
+  # Swift Playgrounds は警告も全部出すので、エラーだけでなく警告（型チェックの時間の目安を除く）が 1 つでもあれば失敗にする
+  app-typecheck-ios-latest:
+    name: App typecheck (newest Xcode)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select the newest Xcode
+        run: |
+          latest=$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)
+          echo "using $latest"
+          sudo xcode-select -s "$latest"
+          xcodebuild -version
+          xcrun --sdk iphonesimulator --show-sdk-version
+
+      - name: Typecheck all app sources against the newest iOS SDK
+        run: |
+          SDK=$(xcrun --sdk iphonesimulator --show-sdk-path)
+          find LocalLLM.swiftpm/Sources/AppModule -name '*.swift' | sort > sources.txt
+          set +e
+          xcrun --sdk iphonesimulator swiftc -typecheck \
+            -sdk "$SDK" \
+            -target arm64-apple-ios18.0-simulator \
+            -swift-version 5 \
+            -parse-as-library \
+            -module-name AppModule \
+            -enable-upcoming-feature MemberImportVisibility \
+            $(cat sources.txt) 2> typecheck.log
+          status=$?
+          set -e
+          echo "----- errors and warnings (count, message) -----"
+          grep -E "(error|warning):" typecheck.log | sed -E 's/^[^:]*:[0-9]+:[0-9]+: //' | sort | uniq -c | sort -rn | head -100 || true
+          echo "----- where -----"
+          # swiftc は渡したとおりのパス（ここでは相対パス）で場所を出すので、パスの形は決めずに探す
+          grep -E "\.swift:[0-9]+:[0-9]+: (error|warning):" typecheck.log | sed -E 's/^.*Sources\/AppModule\///' | head -300 || true
+          if grep -qE "\.swift:[0-9]+:[0-9]+: (error|warning):" typecheck.log; then
+            echo "::error::The app has compiler errors or warnings with the newest Xcode"
+            exit 1
+          fi
+          exit $status
+
+      - name: Build the Swift Playgrounds app package with xcodebuild (newest Xcode)
+        working-directory: LocalLLM.swiftpm
+        run: |
+          xcodebuild -list > /dev/null || true
+          set +e
+          xcodebuild -scheme LocalLLM -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build > build.log 2>&1
+          status=$?
+          set -e
+          grep -E "BUILD (SUCCEEDED|FAILED)" build.log | tail -2
+          echo "----- errors and warnings -----"
+          grep -E "\.swift:[0-9]+:[0-9]+: (error|warning):" build.log | sed -E 's/^.*Sources\/AppModule\///' | sort -u | head -200 || true
+          if [ $status -ne 0 ]; then tail -80 build.log; exit $status; fi
+          if grep -qE "Sources/AppModule/.*\.swift:[0-9]+:[0-9]+: (error|warning):" build.log; then
+            echo "::error::The app build has errors or warnings with the newest Xcode"
+            exit 1
+          fi
+
+      # アプリが iPad で実行中にコンパイルするシェーダを、iOS の Metal コンパイラでコンパイルする。
+      # アプリは Metal 3.2 を指定する。iOS 26 の既定の Metal 4.0 でも通ることを確かめておく
+      - name: Compile the GPU shaders for iOS (Metal 3.2 and 4.0)
+        if: always()
+        run: Tools/ci/check_metal.sh metal3.2 metal4.0
 
   app-typecheck-ios:
     name: App typecheck (iOS SDK)
@@ -154,6 +223,11 @@ jobs:
           grep -E "error:" typecheck.log | head -200 || true
           echo "----- all diagnostics -----"
           cat typecheck.log | tail -400
+          # 型チェックの時間の目安のほかに警告があれば失敗にする（Swift Playgrounds に警告が並ぶので）
+          if grep -E "\.swift:[0-9]+:[0-9]+: warning:" typecheck.log | grep -vq "to type-check"; then
+            echo "::error::The app has compiler warnings"
+            exit 1
+          fi
           exit $status
 
       # Swift Playgrounds builds without optimization, so slow-to-typecheck code makes the iPad build slow
@@ -180,6 +254,39 @@ jobs:
             exit 1
           fi
           echo "No slow type-checking over the limits."
+
+      # Swift Playgrounds 4.6 は Swift 6.0（iOS 18 の SDK）なので、Swift 6.0 の Xcode 16.2 でもエラーが出ないことを確かめる
+      # （4.7 は Swift 6.2・iOS 26 の SDK で、いちばん新しい Xcode の流れで確かめている）
+      - name: Typecheck with Swift 6.0 (Swift Playgrounds 4.6)
+        if: always()
+        run: |
+          old=$(ls -d /Applications/Xcode_16.2.app /Applications/Xcode_16.1.app /Applications/Xcode_16.0.app 2>/dev/null | head -1)
+          if [ -z "$old" ]; then echo "No Xcode with Swift 6.0 on this runner"; exit 0; fi
+          export DEVELOPER_DIR="$old/Contents/Developer"
+          xcrun swiftc --version
+          SDK=$(xcrun --sdk iphonesimulator --show-sdk-path)
+          set +e
+          xcrun --sdk iphonesimulator swiftc -typecheck \
+            -sdk "$SDK" \
+            -target arm64-apple-ios18.0-simulator \
+            -swift-version 5 \
+            -parse-as-library \
+            -module-name AppModule \
+            -enable-upcoming-feature MemberImportVisibility \
+            $(cat sources.txt) 2> typecheck60.log
+          status=$?
+          set -e
+          grep -E "\.swift:[0-9]+:[0-9]+: (error|warning):" typecheck60.log | sed -E 's/^.*Sources\/AppModule\///' | sort -u | head -200 || true
+          grep -E "^(error|warning):" typecheck60.log | sort -u | head -20 || true
+          if [ $status -ne 0 ] || grep -qE "\.swift:[0-9]+:[0-9]+: error:" typecheck60.log; then
+            tail -60 typecheck60.log
+            echo "::error::The app does not compile with Swift 6.0 (Swift Playgrounds 4.6)"
+            exit 1
+          fi
+
+      - name: Compile the GPU shaders for iOS (Metal 3.2, Xcode 16.4)
+        if: always()
+        run: Tools/ci/check_metal.sh metal3.2
 
       # ビルド時間（Swift Playgrounds と同じく最適化なし・arm64）と、その内訳（段階ごと・ファイルごと・関数ごと）
       - name: Build time report

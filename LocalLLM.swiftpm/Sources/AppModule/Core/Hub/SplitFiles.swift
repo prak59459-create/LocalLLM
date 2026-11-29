@@ -99,7 +99,7 @@ enum SplitParts {
         let fileManager = FileManager.default
         try fileManager.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
         let temporary = destination.deletingLastPathComponent().appendingPathComponent(".joining-\(UUID().uuidString)")
-        fileManager.createFile(atPath: temporary.path, contents: nil)
+        _ = fileManager.createFile(atPath: temporary.path, contents: nil)
         let output = try FileHandle(forWritingTo: temporary)
         do {
             for part in parts {

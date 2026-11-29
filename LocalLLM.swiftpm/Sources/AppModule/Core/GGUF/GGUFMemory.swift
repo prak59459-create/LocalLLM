@@ -139,7 +139,8 @@ final class GGUFResidency {
 
     // 型チェックを速くするため、初期化の中身を小さな関数に分けている
 
-    private static let expertSuffixes: [String] = ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"]
+    private static let expertSuffixes: [String] = ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight",
+                                                    "ffn_gate_up_exps.weight"]
 
     /// 層の重みの範囲（専門家を除く）
     private static func layerRegions(_ index: Int, names: [String], store: GGUFWeightStore) -> [GGUFPages.Region] {
@@ -156,16 +157,15 @@ final class GGUFResidency {
     private static func expertRegions(_ index: Int, store: GGUFWeightStore, config: GGUFModelConfig) -> [[GGUFPages.Region]] {
         let prefix: String = "blk.\(index)."
         guard let moe = config.moe, config.layers[index].moe,
-              let gate: GGUFMatrix = try? store.matrix(prefix + "ffn_gate_exps.weight"),
-              let up: GGUFMatrix = try? store.matrix(prefix + "ffn_up_exps.weight"),
-              let down: GGUFMatrix = try? store.matrix(prefix + "ffn_down_exps.weight") else { return [] }
+              let weights: GGUFMoEWeights = try? GGUFMoEWeights(prefix: prefix, store: store) else { return [] }
         let ff: Int = config.layers[index].feedForwardSize
         let d: Int = config.embeddingSize
         var result: [[GGUFPages.Region]] = []
         for expert in 0..<moe.expertCount {
-            var regions: [GGUFPages.Region] = gate.slice((expert * ff)..<((expert + 1) * ff)).regions
-            regions += up.slice((expert * ff)..<((expert + 1) * ff)).regions
-            regions += down.slice((expert * d)..<((expert + 1) * d)).regions
+            let matrices = weights.expert(expert, feedForward: ff, embedding: d)
+            var regions: [GGUFPages.Region] = matrices.gate.regions
+            regions += matrices.up.regions
+            regions += matrices.down.regions
             result.append(regions)
         }
         return result

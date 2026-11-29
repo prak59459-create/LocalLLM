@@ -154,8 +154,9 @@ jobs:
           echo "----- errors and warnings (count, message) -----"
           grep -E "(error|warning):" typecheck.log | sed -E 's/^[^:]*:[0-9]+:[0-9]+: //' | sort | uniq -c | sort -rn | head -100 || true
           echo "----- where -----"
-          grep -E "^/.*(error|warning):" typecheck.log | sed -E 's/^.*Sources\/AppModule\///' | head -300 || true
-          if grep -qE "^/.*(error|warning):" typecheck.log; then
+          # swiftc は渡したとおりのパス（ここでは相対パス）で場所を出すので、パスの形は決めずに探す
+          grep -E "\.swift:[0-9]+:[0-9]+: (error|warning):" typecheck.log | sed -E 's/^.*Sources\/AppModule\///' | head -300 || true
+          if grep -qE "\.swift:[0-9]+:[0-9]+: (error|warning):" typecheck.log; then
             echo "::error::The app has compiler errors or warnings with the newest Xcode"
             exit 1
           fi
@@ -171,12 +172,18 @@ jobs:
           set -e
           grep -E "BUILD (SUCCEEDED|FAILED)" build.log | tail -2
           echo "----- errors and warnings -----"
-          grep -E "^/.*(error|warning):" build.log | sed -E 's/^.*Sources\/AppModule\///' | sort -u | head -200 || true
+          grep -E "\.swift:[0-9]+:[0-9]+: (error|warning):" build.log | sed -E 's/^.*Sources\/AppModule\///' | sort -u | head -200 || true
           if [ $status -ne 0 ]; then tail -80 build.log; exit $status; fi
-          if grep -qE "^/.*Sources/AppModule/.*(error|warning):" build.log; then
+          if grep -qE "Sources/AppModule/.*\.swift:[0-9]+:[0-9]+: (error|warning):" build.log; then
             echo "::error::The app build has errors or warnings with the newest Xcode"
             exit 1
           fi
+
+      # アプリが iPad で実行中にコンパイルするシェーダを、iOS の Metal コンパイラでコンパイルする。
+      # アプリは Metal 3.2 を指定する。iOS 26 の既定の Metal 4.0 でも通ることを確かめておく
+      - name: Compile the GPU shaders for iOS (Metal 3.2 and 4.0)
+        if: always()
+        run: Tools/ci/check_metal.sh metal3.2 metal4.0
 
   app-typecheck-ios:
     name: App typecheck (iOS SDK)
@@ -214,7 +221,7 @@ jobs:
           echo "----- all diagnostics -----"
           cat typecheck.log | tail -400
           # 型チェックの時間の目安のほかに警告があれば失敗にする（Swift Playgrounds に警告が並ぶので）
-          if grep -E "^/.*warning:" typecheck.log | grep -vq "to type-check"; then
+          if grep -E "\.swift:[0-9]+:[0-9]+: warning:" typecheck.log | grep -vq "to type-check"; then
             echo "::error::The app has compiler warnings"
             exit 1
           fi
@@ -244,6 +251,39 @@ jobs:
             exit 1
           fi
           echo "No slow type-checking over the limits."
+
+      # Swift Playgrounds 4.6 は Swift 6.0（iOS 18 の SDK）なので、Swift 6.0 の Xcode 16.2 でもエラーが出ないことを確かめる
+      # （4.7 は Swift 6.2・iOS 26 の SDK で、いちばん新しい Xcode の流れで確かめている）
+      - name: Typecheck with Swift 6.0 (Swift Playgrounds 4.6)
+        if: always()
+        run: |
+          old=$(ls -d /Applications/Xcode_16.2.app /Applications/Xcode_16.1.app /Applications/Xcode_16.0.app 2>/dev/null | head -1)
+          if [ -z "$old" ]; then echo "No Xcode with Swift 6.0 on this runner"; exit 0; fi
+          export DEVELOPER_DIR="$old/Contents/Developer"
+          xcrun swiftc --version
+          SDK=$(xcrun --sdk iphonesimulator --show-sdk-path)
+          set +e
+          xcrun --sdk iphonesimulator swiftc -typecheck \
+            -sdk "$SDK" \
+            -target arm64-apple-ios18.0-simulator \
+            -swift-version 5 \
+            -parse-as-library \
+            -module-name AppModule \
+            -enable-upcoming-feature MemberImportVisibility \
+            $(cat sources.txt) 2> typecheck60.log
+          status=$?
+          set -e
+          grep -E "\.swift:[0-9]+:[0-9]+: (error|warning):" typecheck60.log | sed -E 's/^.*Sources\/AppModule\///' | sort -u | head -200 || true
+          grep -E "^(error|warning):" typecheck60.log | sort -u | head -20 || true
+          if [ $status -ne 0 ] || grep -qE "\.swift:[0-9]+:[0-9]+: error:" typecheck60.log; then
+            tail -60 typecheck60.log
+            echo "::error::The app does not compile with Swift 6.0 (Swift Playgrounds 4.6)"
+            exit 1
+          fi
+
+      - name: Compile the GPU shaders for iOS (Metal 3.2, Xcode 16.4)
+        if: always()
+        run: Tools/ci/check_metal.sh metal3.2
 
       # ビルド時間（Swift Playgrounds と同じく最適化なし・arm64）と、その内訳（段階ごと・ファイルごと・関数ごと）
       - name: Build time report

@@ -476,13 +476,32 @@ final class GGUFMetalModel: GGUFEvaluator {
 
     // MARK: - 用意
 
+    /// シェーダをコンパイルする設定。言語の版を、CI が iOS の Metal コンパイラで確かめている版に決めておく
+    /// （決めないと OS のいちばん新しい版になり、iOS 26 では Metal 4.0 という、確かめていない版でコンパイルされる）
+    static func compileOptions() -> MTLCompileOptions {
+        let options = MTLCompileOptions()
+        #if os(macOS)
+        // テストを動かす Mac（macOS 14 から）
+        if #available(macOS 15.0, *) {
+            options.languageVersion = .version3_2
+        } else {
+            options.languageVersion = .version3_1
+        }
+        #else
+        // アプリは iOS 18 からなので、確かめずに指定する（#available で確かめると「要らない確認」の警告が出る）
+        options.languageVersion = .version3_2
+        #endif
+        return options
+    }
+
     private func makePipelines() throws {
         // simdgroup の行列の計算（まとめての線形層）は Apple7 以降と Mac2 の GPU だけ。コンパイルできなければ使わない
         var library: MTLLibrary?
+        let options = Self.compileOptions()
         if Self.supportsMatrices(device) {
             do {
                 // code は改行で終わらないので、間に改行を入れる（matrixCode の先頭の #define が行の頭に来るように）
-                library = try device.makeLibrary(source: GGUFMetalSource.code + "\n" + GGUFMetalSource.matrixCode, options: nil)
+                library = try device.makeLibrary(source: GGUFMetalSource.code + "\n" + GGUFMetalSource.matrixCode, options: options)
                 matrixNote = "compiled"
             } catch {
                 matrixNote = "compile failed: \(error.localizedDescription)"
@@ -493,7 +512,7 @@ final class GGUFMetalModel: GGUFEvaluator {
         let withMatrices = library != nil
         if library == nil {
             do {
-                library = try device.makeLibrary(source: GGUFMetalSource.code, options: nil)
+                library = try device.makeLibrary(source: GGUFMetalSource.code, options: options)
             } catch {
                 throw GGUFMetalError.unavailable("shader: \(error.localizedDescription)")
             }

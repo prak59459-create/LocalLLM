@@ -142,10 +142,14 @@ final class VoiceController: NSObject, AVSpeechSynthesizerDelegate {
         }
     }
 
+    /// Bluetooth のヘッドセット（HFP）のマイクも使う。iOS 26 の SDK では .allowBluetooth が .allowBluetoothHFP に名前が変わって
+    /// 古い名前は非推奨の警告が出るが、新しい名前は iOS 18 の SDK に無い。どちらの SDK でも警告なしでビルドできるよう、値（0x4）で指定する
+    private static let bluetoothHeadsets = AVAudioSession.CategoryOptions(rawValue: 0x4)
+
     private func begin(recognizer: SFSpeechRecognizer, onUpdate: @escaping (String) -> Void,
                        onFinish: @escaping (String) -> Void) throws {
         let audioSession = AVAudioSession.sharedInstance()
-        try audioSession.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, .duckOthers, .allowBluetooth])
+        try audioSession.setCategory(.playAndRecord, mode: .measurement, options: [.defaultToSpeaker, .duckOthers, Self.bluetoothHeadsets])
         try audioSession.setActive(true, options: .notifyOthersOnDeactivation)
 
         let request = SFSpeechAudioBufferRecognitionRequest()

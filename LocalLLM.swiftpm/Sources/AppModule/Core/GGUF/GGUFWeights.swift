@@ -315,6 +315,9 @@ struct GGUFGlobalWeights {
     var outputNorm: UnsafePointer<Float>?
     var outputNormBias: UnsafePointer<Float>?
     var ropeFactors: UnsafePointer<Float>?
+    /// LongRoPE（Phi-3.5・Phi-4 mini）の周波数の割り算。短い文脈用と長い文脈用（rope_freqs が無いときに使う）
+    var ropeFactorsShort: UnsafePointer<Float>?
+    var ropeFactorsLong: UnsafePointer<Float>?
     /// 層ごとの入力（Gemma 4）
     var perLayerEmbedding: GGUFMatrix?
     var perLayerProjection: GGUFMatrix?
@@ -329,11 +332,23 @@ struct GGUFGlobalWeights {
         outputNorm = store.vector("output_norm.weight") ?? store.vector("token_embd_norm.weight")
         outputNormBias = store.vector("output_norm.bias")
         ropeFactors = store.vector("rope_freqs.weight")
+        ropeFactorsShort = store.vector("rope_factors_short.weight")
+        ropeFactorsLong = store.vector("rope_factors_long.weight")
         if config.perLayerInputSize > 0 {
             perLayerEmbedding = try store.matrix("per_layer_token_embd.weight")
             perLayerProjection = try store.matrix("per_layer_model_proj.weight")
             perLayerProjectionNorm = try store.requiredVector("per_layer_proj_norm.weight")
         }
+    }
+}
+
+extension GGUFGlobalWeights {
+    /// 文脈の長さ context で使う、RoPE の周波数の割り算（llama.cpp の get_rope_factors: rope_freqs があればそれ、
+    /// 無ければ、学習したときの長さより長い文脈なら long、そうでなければ short）
+    func ropeFactors(context: Int, config: GGUFModelConfig) -> UnsafePointer<Float>? {
+        if let ropeFactors { return ropeFactors }
+        let original = config.ropeOriginalContext > 0 ? config.ropeOriginalContext : config.contextLength
+        return context > original ? ropeFactorsLong : ropeFactorsShort
     }
 }
 

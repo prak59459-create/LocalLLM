@@ -37,7 +37,7 @@ extension GGUFModelConfig {
             rules.norm = .layer
         case .qwen, .qwen2, .qwen2vl, .qwen3, .qwen3vl, .phi3, .exaone, .seedOSS, .openelm, .lfm2, .qwen35, .qwen2moe, .qwen3moe, .olmoe,
              .qwen3vlmoe, .glm4moe, .dots1, .smallthinker, .lfm2moe, .qwen35moe, .hunyuanMoE, .minimaxM2, .bailingmoe2, .exaoneMoE,
-             .hyV3, .mellum, .afmoe, .gptOSS, .flint, .kolibri1, .maple:
+             .hyV3, .mellum, .afmoe, .gptOSS, .flint, .kolibri1, .maple, .phimoe:
             break
         case .plamo:
             rules.parallel = true
@@ -144,6 +144,9 @@ extension GGUFModelConfig {
         ropeScale = rope.scale
         yarn = rope.yarn
         slidingRopeScale = rope.slidingScale
+        // llama.cpp は attn_factor を cos / sin に掛ける（YaRN のときは YaRN の倍率に入れてある）
+        ropeAttentionFactor = rope.yarn == nil ? Float(file.archDouble("rope.scaling.attn_factor") ?? 1) : 1
+        ropeOriginalContext = file.archInt("rope.scaling.original_context_length") ?? (file.archInt("context_length") ?? 0)
         contextLength = try Self.usableContext(file, family: family, trained: contextLength, yarn: yarn,
                                                learnedPositions: rules.learnedPositions)
 
@@ -375,7 +378,8 @@ extension GGUFModelConfig {
     /// 専門家の混合に対応している系列
     static let moeFamilies: Set<Family> = [.qwen2moe, .qwen3moe, .olmoe, .granitemoe, .llama, .qwen3vlmoe, .deepseek, .ernie45moe,
                                            .bailingmoe, .glm4moe, .dots1, .smallthinker, .lfm2moe, .qwen35moe, .hunyuanMoE, .minimaxM2,
-                                           .bailingmoe2, .exaoneMoE, .hyV3, .mellum, .afmoe, .gptOSS, .flint, .kolibri1, .maple]
+                                           .bailingmoe2, .exaoneMoE, .hyV3, .mellum, .afmoe, .gptOSS, .flint, .kolibri1, .maple,
+                                           .phimoe]
 
     /// 専門家の重みの倍率を llama.cpp が 1 に決めている系列（expert_weights_scale を読まない）
     private static let unitScaleFamilies: Set<Family> = [.kolibri1, .maple]
@@ -421,8 +425,9 @@ extension GGUFModelConfig {
     /// 使える文脈の長さ（伸ばす仕組みのうち使わないものがあれば、その元の長さまで）
     private static func usableContext(_ file: GGUFFile, family: Family, trained: Int, yarn: YaRN?, learnedPositions: Bool) throws -> Int {
         var context = trained
-        if yarn == nil, let original = file.archInt("rope.scaling.original_context_length"), original > 0 {
-            // 学習時より長い文脈に伸ばす仕組みのうち、YaRN 以外は使わないので、学習時の長さまでにする
+        if yarn == nil, !file.has("rope_factors_long.weight"), let original = file.archInt("rope.scaling.original_context_length"),
+           original > 0 {
+            // 学習時より長い文脈に伸ばす仕組みのうち、YaRN と LongRoPE（rope_factors_long）以外は使わないので、学習時の長さまでにする
             context = min(context, original)
         }
         if family == .mistral3, (file.archDouble("attention.temperature_scale") ?? 0) != 0 {
@@ -772,6 +777,7 @@ extension GGUFModelConfig {
     func tensorNames(in file: GGUFFile) -> [String] {
         var names = ["token_embd.weight"]
         let optional = ["output_norm.weight", "output_norm.bias", "token_embd_norm.weight", "output.weight", "output.bias", "rope_freqs.weight",
+                        "rope_factors_short.weight", "rope_factors_long.weight",
                         "position_embd.weight", "per_layer_token_embd.weight", "per_layer_model_proj.weight",
                         "per_layer_proj_norm.weight", "nextn.pre_projection.weight", "nextn.post_projection.weight"]
         names.append(contentsOf: optional.filter { file.has($0) })

@@ -317,8 +317,9 @@ final class GGUFMetalModel: GGUFEvaluator {
         self.maxContext = max(8, min(config.contextLength, maxContext ?? config.contextLength))
         let globals = try GGUFGlobalWeights(store: store, config: config)
         self.globals = globals
-        fullRope = GGUFRope.table(config: config, sliding: false, factors: globals.ropeFactors)
-        slidingRope = GGUFRope.table(config: config, sliding: true, factors: globals.ropeFactors)
+        let ropeFactors = globals.ropeFactors(context: self.maxContext, config: config)
+        fullRope = GGUFRope.table(config: config, sliding: false, factors: ropeFactors)
+        slidingRope = GGUFRope.table(config: config, sliding: true, factors: ropeFactors)
 
         let capacity = Self.batchCapacity(config: config)
         batchCapacity = capacity

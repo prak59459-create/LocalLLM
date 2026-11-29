@@ -39,7 +39,8 @@ enum GGUFRope {
             }
             frequencies.append(Float(frequency))
         }
-        return Table(frequencies: frequencies, magnitude: yarn?.magnitude ?? 1)
+        // YaRN でなければ、rope.scaling.attn_factor を cos / sin に掛ける（LongRoPE。llama.cpp の yarn_attn_factor）
+        return Table(frequencies: frequencies, magnitude: yarn?.magnitude ?? (config.yarn == nil ? config.ropeAttentionFactor : 1))
     }
 
     /// YaRN で、伸ばす周波数と伸ばさない周波数の境目（ggml_rope_yarn_corr_dims）

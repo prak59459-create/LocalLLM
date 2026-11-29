@@ -245,6 +245,11 @@ def build(name, spec, path, seed):
         w.add_tensor("output.bias", bias(VOCAB))
     if spec.get("rope_freqs"):
         w.add_tensor("rope_freqs.weight", np.array([1.0, 1.5, 3.0, 8.0], dtype=np.float32)[: (spec["rope_dims"] or head_dim) // 2])
+    if spec.get("rope_factors"):
+        # LongRoPE（Phi-3.5・Phi-4 mini）: 学習した長さまでは short、それより長い文脈では long の割り算
+        pairs = (spec["rope_dims"] or head_dim) // 2
+        w.add_tensor("rope_factors_short.weight", np.array([1.0, 1.1, 1.4, 2.0], dtype=np.float32)[:pairs])
+        w.add_tensor("rope_factors_long.weight", np.array([1.0, 2.5, 6.0, 15.0], dtype=np.float32)[:pairs])
     for i in range(layers):
         p = f"blk.{i}."
         q, kv, ff = heads[i] * head_dim, kv_heads[i] * head_dim, ffs[i]
@@ -602,6 +607,17 @@ MORE_MOE_SPECS = {
                   meta={"attention.sliding_window": 4, "attention.sliding_window_pattern": [1, 1, 0, 1, 0],
                         "swiglu_clamp_exp": 0.5},
                   moe=dict(experts=4, used=2, ff=16)),
+    # Phi-3.5-MoE: RMSNorm にバイアス・q k v o と出力のバイアス・LongRoPE（短い文脈なので short の割り算）。
+    # llama.cpp は文脈の長さを 256 の倍数に切り上げる（64 → 256）ので、学習した長さは 256 にする
+    "phimoe": dict(norm_bias=True, qkv_bias=True, o_bias=True, output=True, output_bias=True, rope_factors=True,
+                   meta={"rope.scaling.attn_factor": 1.19, "rope.scaling.original_context_length": 256},
+                   moe=dict(experts=4, used=2, dense_sized=True)),
+    # Phi-3 の LongRoPE: 文脈が学習した長さを超えなければ short、超えれば long の割り算と、cos / sin × attn_factor
+    # （llama.cpp の文脈は 256 に切り上げられるので、学習した長さ 256 なら short、32 なら long）
+    "phi3-longrope": dict(arch="phi3", qkv="fused", ffn="fused", output=True, rope_factors=True,
+                          meta={"rope.scaling.attn_factor": 1.19, "rope.scaling.original_context_length": 256}),
+    "phi3-longrope-long": dict(arch="phi3", qkv="fused", ffn="fused", output=True, rope_factors=True,
+                               meta={"rope.scaling.attn_factor": 1.19, "rope.scaling.original_context_length": 32}),
 }
 
 

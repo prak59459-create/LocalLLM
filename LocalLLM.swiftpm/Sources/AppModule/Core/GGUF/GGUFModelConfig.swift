@@ -16,7 +16,7 @@ struct GGUFModelConfig: Codable, Equatable, Sendable {
         case qwen3vlmoe, deepseek, bailingmoe, ernie45moe = "ernie4_5-moe"
         case glm4moe, dots1, smallthinker, lfm2moe, qwen35moe, hunyuanMoE = "hunyuan-moe", minimaxM2 = "minimax-m2"
         case bailingmoe2, exaoneMoE = "exaone-moe", hyV3 = "hy_v3", mellum, afmoe, gptOSS = "gpt-oss", flint
-        case kolibri1, maple
+        case kolibri1, maple, phimoe
         /// Gemma 4 の MTP（先読み）用の小さなモデル。本体の隠れ状態と KV キャッシュを使う
         case gemma4Assistant = "gemma4-assistant"
     }
@@ -309,6 +309,14 @@ struct GGUFModelConfig: Codable, Equatable, Sendable {
     /// 注意のシンク（ヘッドごとの値を softmax の分母にだけ足す。gpt-oss など）
     var hasAttentionSinks = false
 
+    // MARK: 版 6 で足したもの（無ければ既定の値）
+
+    /// RoPE の cos / sin に掛ける倍率（rope.scaling.attn_factor。YaRN でないとき。Phi-3.5・Phi-4 mini の LongRoPE は 1.19）
+    var ropeAttentionFactor: Float = 1
+    /// RoPE を学習したときの文脈の長さ（rope.scaling.original_context_length。0 なら contextLength）。
+    /// LongRoPE は、使う文脈がこれより長ければ rope_factors_long、そうでなければ rope_factors_short を使う
+    var ropeOriginalContext = 0
+
     var kvSize: Int { kvHeadCount * headSize }
     var querySize: Int { headCount * headSize }
 
@@ -397,6 +405,7 @@ struct GGUFModelConfig: Codable, Equatable, Sendable {
         case learnedPositions, residualScale, logitScale, perLayerInputSize, slidingRopeDimensions
         case ropeFactorsOnSlidingLayers, slidingRopeScale, qkNormAfterRope, convolutionLength, yarn
         case deltaNet, attentionOutputGate, moe, drafterOutputSize, attentionGate, hasAttentionSinks
+        case ropeAttentionFactor, ropeOriginalContext
     }
 
     init(from decoder: Decoder) throws {
@@ -454,5 +463,7 @@ struct GGUFModelConfig: Codable, Equatable, Sendable {
         drafterOutputSize = try c.decodeIfPresent(Int.self, forKey: .drafterOutputSize) ?? 0
         attentionGate = try c.decodeIfPresent(AttentionGate.self, forKey: .attentionGate)
         hasAttentionSinks = try c.decodeIfPresent(Bool.self, forKey: .hasAttentionSinks) ?? false
+        ropeAttentionFactor = try c.decodeIfPresent(Float.self, forKey: .ropeAttentionFactor) ?? 1
+        ropeOriginalContext = try c.decodeIfPresent(Int.self, forKey: .ropeOriginalContext) ?? 0
     }
 }

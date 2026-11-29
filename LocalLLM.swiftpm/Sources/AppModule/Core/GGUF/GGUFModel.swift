@@ -97,8 +97,9 @@ final class GGUFModel: GGUFEvaluator {
         let globals = try GGUFGlobalWeights(store: store, config: config)
         self.globals = globals
         layers = try (0..<config.layerCount).map { try GGUFLayerWeights.load($0, store: store, config: config) }
-        fullRope = GGUFRope.table(config: config, sliding: false, factors: globals.ropeFactors)
-        slidingRope = GGUFRope.table(config: config, sliding: true, factors: globals.ropeFactors)
+        let ropeFactors = globals.ropeFactors(context: self.maxContext, config: config)
+        fullRope = GGUFRope.table(config: config, sliding: false, factors: ropeFactors)
+        slidingRope = GGUFRope.table(config: config, sliding: true, factors: ropeFactors)
         deltaLayers = shapes.map { shape in config.deltaNet.flatMap { shape.deltaNet ? GGUFDeltaNetLayer(sizes: $0) : nil } }
         if let moe = config.moe { expertUse = shapes.map { $0.moe ? [Int](repeating: 0, count: moe.expertCount) : [] } }
         allocateCache()
@@ -347,6 +348,8 @@ final class GGUFModel: GGUFEvaluator {
         case .rms:
             GGUFKernels.rmsNorm(x, weight: weight, rows: rows, columns: columns, epsilon: config.normEpsilon, into: output,
                                 weightStride: weightStride)
+            // RMSNorm にもバイアスがあれば足す（Phi-3.5-MoE。GPU の rms_norm も同じ）
+            if let bias, weightStride == 0 { MiniMath.addBias(bias, to: output, rows: rows, columns: columns) }
         case .layer:
             GGUFKernels.layerNorm(x, weight: weight, bias: bias, rows: rows, columns: columns, epsilon: config.normEpsilon,
                                   into: output, weightStride: weightStride)

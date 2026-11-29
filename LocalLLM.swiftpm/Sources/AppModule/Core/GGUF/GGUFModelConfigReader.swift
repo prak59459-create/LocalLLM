@@ -40,6 +40,8 @@ extension GGUFModelConfig {
         case .olmo:
             rules.splitPairs = false
             rules.norm = .layer
+        case .dbrx:
+            rules.norm = .layer
         case .qwen, .qwen2, .qwen2vl, .qwen3, .qwen3vl, .phi3, .exaone, .seedOSS, .openelm, .lfm2, .qwen35, .qwen2moe, .qwen3moe, .olmoe,
              .qwen3vlmoe, .glm4moe, .dots1, .smallthinker, .lfm2moe, .qwen35moe, .hunyuanMoE, .minimaxM2, .bailingmoe2, .exaoneMoE,
              .hyV3, .mellum, .afmoe, .gptOSS, .flint, .kolibri1, .maple, .phimoe:
@@ -179,9 +181,9 @@ extension GGUFModelConfig {
             // llama.cpp は 7B（32 層）だけ RoPE、それ以外は ALiBi
             throw GGUFError.unsupportedArchitecture("baichuan (ALiBi)")
         }
-        if family == .olmo, (file.archDouble("attention.clamp_kqv") ?? 0) > 0 {
-            throw GGUFError.unsupportedArchitecture("olmo (clamp_kqv)")
-        }
+        // q・k・v の射影の値を ±clamp_kqv に抑える（llama.cpp の build_qkv。DBRX・OLMo）
+        let clamp = Float(file.archDouble("attention.clamp_kqv") ?? 0)
+        qkvClamp = clamp > 0 ? clamp : 0
         try validateTensors(file)
     }
 
@@ -388,7 +390,7 @@ extension GGUFModelConfig {
     static let moeFamilies: Set<Family> = [.qwen2moe, .qwen3moe, .olmoe, .granitemoe, .llama, .qwen3vlmoe, .deepseek, .ernie45moe,
                                            .bailingmoe, .glm4moe, .dots1, .smallthinker, .lfm2moe, .qwen35moe, .hunyuanMoE, .minimaxM2,
                                            .bailingmoe2, .exaoneMoE, .hyV3, .mellum, .afmoe, .gptOSS, .flint, .kolibri1, .maple,
-                                           .phimoe, .graniteSWA, .cohere2moe]
+                                           .phimoe, .graniteSWA, .cohere2moe, .dbrx]
 
     /// 専門家の重みの倍率を llama.cpp が 1 に決めている系列（expert_weights_scale を読まない）
     private static let unitScaleFamilies: Set<Family> = [.kolibri1, .maple]
@@ -814,7 +816,7 @@ extension GGUFModelConfig {
             "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_qkv.weight",
             "attn_q.bias", "attn_k.bias", "attn_v.bias", "attn_qkv.bias", "attn_output.weight", "attn_output.bias",
             "attn_q_norm.weight", "attn_k_norm.weight", "post_attention_norm.weight",
-            "ffn_norm.weight", "ffn_norm.bias", "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight",
+            "ffn_norm.weight", "ffn_norm.bias", "attn_output_norm.weight", "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight",
             "ffn_gate.bias", "ffn_up.bias", "ffn_down.bias", "post_ffw_norm.weight",
             "inp_gate.weight", "proj.weight", "post_norm.weight", "layer_output_scale.weight",
             "shortconv.conv.weight", "shortconv.in_proj.weight", "shortconv.out_proj.weight",

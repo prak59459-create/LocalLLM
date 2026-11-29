@@ -495,6 +495,16 @@ final class GGUFMetalModel: GGUFEvaluator {
         return options
     }
 
+    /// q・k・v の射影の値を ±clamp_kqv に抑える（DBRX・OLMo。抑えないモデルでは何もしない）
+    private func clampProjection(_ encoder: MTLComputeCommandEncoder, _ buffer: MTLBuffer, offset: Int, count: Int) {
+        guard config.qkvClamp > 0 else { return }
+        var arguments = GGUFMetalArgs()
+        arguments.count = UInt32(count)
+        arguments.outOffset = UInt32(offset)
+        arguments.scale = config.qkvClamp
+        run(.clampValues, encoder, [(buffer, 0)], arguments, width: count)
+    }
+
     private func makePipelines() throws {
         // simdgroup の行列の計算（まとめての線形層）は Apple7 以降と Mac2 の GPU だけ。コンパイルできなければ使わない
         var library: MTLLibrary?
@@ -1600,6 +1610,7 @@ final class GGUFMetalModel: GGUFEvaluator {
             run(.splitQueryGate, encoder, [(queryGate, 0), (queries, 0), (outputGate, 0)], split, width: size, height: n * heads)
         } else {
             linear(encoder, layer.query, input: input, inStride: d, count: n, output: queries, outStride: q)
+            clampProjection(encoder, queries, offset: 0, count: n * q)
         }
         normalizeAndRotate(encoder, queries, layer.queryNorm, heads: heads, count: n, layer: index)
 
@@ -1610,8 +1621,10 @@ final class GGUFMetalModel: GGUFEvaluator {
             let keyTarget = half ? stagedKeys : keyBuffer, valueTarget = half ? stagedValues : valueBuffer
             let offset = half ? 0 : cacheOffset
             linear(encoder, key, input: input, inStride: d, count: n, output: keyTarget, outOffset: offset, outStride: kv)
+            clampProjection(encoder, keyTarget, offset: offset, count: n * kv)
             if let value = layer.value {
                 linear(encoder, value, input: input, inStride: d, count: n, output: valueTarget, outOffset: offset, outStride: kv)
+                clampProjection(encoder, valueTarget, offset: offset, count: n * kv)
             } else {
                 // Gemma 4: v が無ければ、正規化する前の k を使う
                 scaleAdd(encoder, keyTarget, inOffset: offset, into: valueTarget, outOffset: offset, count: n * kv)

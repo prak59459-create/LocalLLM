@@ -392,6 +392,7 @@ final class GGUFModel: GGUFEvaluator {
             outputGate = gate
         } else {
             linear(layer.query, bias: layer.queryBias, input: input, count: n, output: qs)
+            if config.qkvClamp > 0 { GGUFKernels.clamp(qs, count: n * q, limit: config.qkvClamp) }
         }
         if config.qkNormAfterRope { rotate(qs, heads: shape.headCount, layer: index, count: n) }
         if let norm = layer.queryNorm {
@@ -403,8 +404,10 @@ final class GGUFModel: GGUFEvaluator {
         if shape.kvLayer == index, let keyMatrix = layer.key {
             let ks = newKeys.reserve(n * kv), vs = newValues.reserve(n * kv)
             linear(keyMatrix, bias: layer.keyBias, input: input, count: n, output: ks)
+            if config.qkvClamp > 0 { GGUFKernels.clamp(ks, count: n * kv, limit: config.qkvClamp) }
             if let value = layer.value {
                 linear(value, bias: layer.valueBias, input: input, count: n, output: vs)
+                if config.qkvClamp > 0 { GGUFKernels.clamp(vs, count: n * kv, limit: config.qkvClamp) }
             } else {
                 // Gemma 4: v が無ければ、正規化する前の k を使う
                 vs.update(from: ks, count: n * kv)

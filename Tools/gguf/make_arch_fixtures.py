@@ -637,6 +637,9 @@ MORE_MOE_SPECS = {
                              "expert_shared_count": 1, "expert_weights_norm": True, "expert_gating_func": 2,
                              "expert_weights_scale": 1.5},
                        moe=dict(experts=4, used=2, ff=16, shared=24, dense_lead=1)),
+    # DBRX: LayerNorm（バイアスなし）・q k v をまとめた射影の値を ±clamp_kqv に抑える・FFN の前の正規化は attn_output_norm
+    "dbrx": dict(norm="layer", qkv="fused", output=True, ffn_norm_name="attn_output_norm",
+                 meta={"attention.clamp_kqv": 0.8}, moe=dict(experts=4, used=2, dense_sized=True)),
 }
 
 

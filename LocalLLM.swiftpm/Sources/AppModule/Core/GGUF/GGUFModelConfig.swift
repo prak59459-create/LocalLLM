@@ -16,7 +16,7 @@ struct GGUFModelConfig: Codable, Equatable, Sendable {
         case qwen3vlmoe, deepseek, bailingmoe, ernie45moe = "ernie4_5-moe"
         case glm4moe, dots1, smallthinker, lfm2moe, qwen35moe, hunyuanMoE = "hunyuan-moe", minimaxM2 = "minimax-m2"
         case bailingmoe2, exaoneMoE = "exaone-moe", hyV3 = "hy_v3", mellum, afmoe, gptOSS = "gpt-oss", flint
-        case kolibri1, maple, phimoe, graniteSWA = "granite_swa", cohere2moe
+        case kolibri1, maple, phimoe, graniteSWA = "granite_swa", cohere2moe, dbrx
         /// Gemma 4 の MTP（先読み）用の小さなモデル。本体の隠れ状態と KV キャッシュを使う
         case gemma4Assistant = "gemma4-assistant"
     }
@@ -319,6 +319,8 @@ struct GGUFModelConfig: Codable, Equatable, Sendable {
     /// RoPE を学習したときの文脈の長さ（rope.scaling.original_context_length。0 なら contextLength）。
     /// LongRoPE は、使う文脈がこれより長ければ rope_factors_long、そうでなければ rope_factors_short を使う
     var ropeOriginalContext = 0
+    /// q・k・v の射影の値を ±qkvClamp に抑える（attention.clamp_kqv。DBRX・OLMo。0 なら抑えない）
+    var qkvClamp: Float = 0
 
     var kvSize: Int { kvHeadCount * headSize }
     var querySize: Int { headCount * headSize }
@@ -328,6 +330,8 @@ struct GGUFModelConfig: Codable, Equatable, Sendable {
 
     /// FFN の前の正規化の重みの名前（Seed-OSS・Qwen3.5・GLM-4.5 は post_attention_norm という名前で持つ）
     var feedForwardNormName: String {
+        // DBRX は attn_output_norm という名前で持つ
+        if family == .dbrx { return "attn_output_norm" }
         let families: Set<Family> = [.seedOSS, .qwen35, .qwen35moe, .glm4moe, .gptOSS]
         return families.contains(family) ? "post_attention_norm" : "ffn_norm"
     }
@@ -408,7 +412,7 @@ struct GGUFModelConfig: Codable, Equatable, Sendable {
         case learnedPositions, residualScale, logitScale, perLayerInputSize, slidingRopeDimensions
         case ropeFactorsOnSlidingLayers, slidingRopeScale, qkNormAfterRope, convolutionLength, yarn
         case deltaNet, attentionOutputGate, moe, drafterOutputSize, attentionGate, hasAttentionSinks
-        case ropeAttentionFactor, ropeOriginalContext
+        case ropeAttentionFactor, ropeOriginalContext, qkvClamp
     }
 
     init(from decoder: Decoder) throws {
@@ -468,5 +472,6 @@ struct GGUFModelConfig: Codable, Equatable, Sendable {
         hasAttentionSinks = try c.decodeIfPresent(Bool.self, forKey: .hasAttentionSinks) ?? false
         ropeAttentionFactor = try c.decodeIfPresent(Float.self, forKey: .ropeAttentionFactor) ?? 1
         ropeOriginalContext = try c.decodeIfPresent(Int.self, forKey: .ropeOriginalContext) ?? 0
+        qkvClamp = try c.decodeIfPresent(Float.self, forKey: .qkvClamp) ?? 0
     }
 }

@@ -66,6 +66,7 @@ enum GGUFMetalSource {
         case attentionScoresHalf = "attention_scores_half"
         case attentionCombineHalf = "attention_combine_half"
         case storeKV = "store_kv"
+        case clampValues = "clamp_values"
         /// Gated DeltaNet（Qwen3.5）: 短い畳み込み・その記録の更新・記憶の更新（数字はキーのヘッドの大きさ ÷ 8）
         case deltaConvolve = "delta_convolve"
         case deltaHistory = "delta_history"
@@ -1309,6 +1310,15 @@ enum GGUFMetalSource {
         if (gid >= a.count) { return; }
         keyCache[a.outOffset + gid] = half(clamp(keys[gid], -65504.0f, 65504.0f));
         valueCache[a.outOffset + gid] = half(clamp(values[gid], -65504.0f, 65504.0f));
+    }
+
+    // 値を ±scale に抑える（outOffset から count 個。DBRX・OLMo の clamp_kqv）。gid = 要素
+    kernel void clamp_values(device float *x [[buffer(0)]],
+                             constant Args &a [[buffer(1)]],
+                             uint gid [[thread_position_in_grid]]) {
+        if (gid >= a.count) { return; }
+        uint index = a.outOffset + gid;
+        x[index] = clamp(x[index], -a.scale, a.scale);
     }
 
     // KV キャッシュの 4 個ずつ（Float か半精度。ふだんは半精度、Float で計算した正解と比べるテストだけ Float）

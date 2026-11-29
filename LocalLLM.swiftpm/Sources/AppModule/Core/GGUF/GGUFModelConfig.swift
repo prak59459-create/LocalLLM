@@ -16,7 +16,7 @@ struct GGUFModelConfig: Codable, Equatable, Sendable {
         case qwen3vlmoe, deepseek, bailingmoe, ernie45moe = "ernie4_5-moe"
         case glm4moe, dots1, smallthinker, lfm2moe, qwen35moe, hunyuanMoE = "hunyuan-moe", minimaxM2 = "minimax-m2"
         case bailingmoe2, exaoneMoE = "exaone-moe", hyV3 = "hy_v3", mellum, afmoe, gptOSS = "gpt-oss", flint
-        case kolibri1, maple, phimoe
+        case kolibri1, maple, phimoe, graniteSWA = "granite_swa"
         /// Gemma 4 の MTP（先読み）用の小さなモデル。本体の隠れ状態と KV キャッシュを使う
         case gemma4Assistant = "gemma4-assistant"
     }

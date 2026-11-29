@@ -274,8 +274,16 @@ struct GGUFMoEWeights {
         upBias = store.vector(prefix + "ffn_up_exps.bias")
         downBias = store.vector(prefix + "ffn_down_exps.bias")
         if store.has(prefix + "ffn_up_shexp.weight") {
-            sharedGate = try store.matrix(prefix + "ffn_gate_shexp.weight")
-            sharedUp = try store.matrix(prefix + "ffn_up_shexp.weight")
+            if store.has(prefix + "ffn_gate_shexp.weight") {
+                sharedGate = try store.matrix(prefix + "ffn_gate_shexp.weight")
+                sharedUp = try store.matrix(prefix + "ffn_up_shexp.weight")
+            } else {
+                // gate と up が 1 つ（[2ff][d]: 前半が gate、後半が up。llama.cpp の LLM_FFN_SWIGLU）
+                let fused = try store.matrix(prefix + "ffn_up_shexp.weight")
+                let ff = fused.rows / 2
+                sharedGate = fused.slice(0..<ff)
+                sharedUp = fused.slice(ff..<(2 * ff))
+            }
             sharedDown = try store.matrix(prefix + "ffn_down_shexp.weight")
         }
         sharedRouter = store.vector(prefix + "ffn_gate_inp_shexp.weight")

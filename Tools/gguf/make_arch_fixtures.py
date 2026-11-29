@@ -312,7 +312,12 @@ def build(name, spec, path, seed):
                 w.add_tensor(p + "ffn_gate_exps.bias", (0.1 * rng.standard_normal((e, f))).astype(np.float32))
                 w.add_tensor(p + "ffn_up_exps.bias", (0.1 * rng.standard_normal((e, f))).astype(np.float32))
                 w.add_tensor(p + "ffn_down_exps.bias", (0.1 * rng.standard_normal((e, DIM))).astype(np.float32))
-            if moe.get("shared"):
+            if moe.get("shared") and moe.get("shared_fused"):
+                # gate と up を 1 つにまとめた共通の専門家（[2 × sf][d]: 前半が gate、後半が up。Granite 4.1）
+                sf = moe["shared"]
+                w.add_tensor(p + "ffn_up_shexp.weight", np.concatenate([mat(sf, DIM), mat(sf, DIM)]))
+                w.add_tensor(p + "ffn_down_shexp.weight", mat(DIM, sf))
+            elif moe.get("shared"):
                 sf = moe["shared"]
                 w.add_tensor(p + "ffn_gate_shexp.weight", mat(sf, DIM))
                 w.add_tensor(p + "ffn_up_shexp.weight", mat(sf, DIM))
@@ -618,6 +623,13 @@ MORE_MOE_SPECS = {
                           meta={"rope.scaling.attn_factor": 1.19, "rope.scaling.original_context_length": 256}),
     "phi3-longrope-long": dict(arch="phi3", qkv="fused", ffn="fused", output=True, rope_factors=True,
                                meta={"rope.scaling.attn_factor": 1.19, "rope.scaling.original_context_length": 32}),
+    # Granite 4.1（granite_swa）: Granite の倍率・注意のシンク・直近を見る並びと RoPE の並び・
+    # gate と up をまとめた共通の専門家
+    "granite_swa": dict(o_bias=True, sinks=True, layers=5,
+                        meta={"logit_scale": 4.0, "residual_scale": 0.5, "embedding_scale": 3.0, "attention.scale": 0.3,
+                              "attention.sliding_window": 4, "attention.sliding_window_pattern": [1, 1, 0, 1, 0],
+                              "attention.rope_pattern": [1, 1, 0, 1, 1]},
+                        moe=dict(experts=4, used=2, dense_sized=True, shared=24, shared_fused=True)),
 }
 
 

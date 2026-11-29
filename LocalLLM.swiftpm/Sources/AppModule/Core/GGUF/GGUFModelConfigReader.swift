@@ -19,7 +19,7 @@ extension GGUFModelConfig {
         var rules = Rules()
         switch family {
         case .llama, .mistral3, .internlm2, .xverse, .baichuan, .ernie45, .granite, .granitemoe, .minicpm, .smollm3, .maincoder, .chatglm,
-             .deepseek, .bailingmoe, .ernie45moe:
+             .deepseek, .bailingmoe, .ernie45moe, .graniteSWA:
             rules.splitPairs = false
         case .glm4:
             // 画像も扱う版（GLM-4V）は M-RoPE（文章だけなら NEOX と同じ）
@@ -208,7 +208,7 @@ extension GGUFModelConfig {
         // EXAONE MoE の直近だけを見る層は、全体と同じ底（llama.cpp の get_rope_params）
         if family == .exaoneMoE { slidingBase = base }
         // Flint は直近だけを見る層の底を読まず、llama.cpp の既定（10000）のまま
-        if family == .flint { slidingBase = 10000 }
+        if family == .flint || family == .graniteSWA { slidingBase = 10000 }
         // Kolibri-1 は直近だけを見る層の底を読まず、全体と同じ底
         if family == .kolibri1 { slidingBase = base }
         let (scale, yarn) = ropeScaling(file)
@@ -278,6 +278,8 @@ extension GGUFModelConfig {
         var shared = 0
         if sharedExpertFamilies.contains(family) {
             shared = (0..<layers).lazy.compactMap { file.tensor("blk.\($0).ffn_up_shexp.weight")?.dimensions.dropFirst().first }.first ?? 0
+            // gate と up が 1 つにまとまっている（ffn_gate_shexp が無く、ffn_up_shexp が 2 × ff 行。Granite 4.1）
+            if shared > 0, Self.hasFusedSharedExpert(file, layers: layers) { shared /= 2 }
         }
         let gated = shared > 0 && (0..<layers).contains { file.has("blk.\($0).ffn_gate_inp_shexp.weight") }
         let ff: Int = merged ? up.dimensions[1] / 2 : up.dimensions[1]
@@ -379,7 +381,7 @@ extension GGUFModelConfig {
     static let moeFamilies: Set<Family> = [.qwen2moe, .qwen3moe, .olmoe, .granitemoe, .llama, .qwen3vlmoe, .deepseek, .ernie45moe,
                                            .bailingmoe, .glm4moe, .dots1, .smallthinker, .lfm2moe, .qwen35moe, .hunyuanMoE, .minimaxM2,
                                            .bailingmoe2, .exaoneMoE, .hyV3, .mellum, .afmoe, .gptOSS, .flint, .kolibri1, .maple,
-                                           .phimoe]
+                                           .phimoe, .graniteSWA]
 
     /// 専門家の重みの倍率を llama.cpp が 1 に決めている系列（expert_weights_scale を読まない）
     private static let unitScaleFamilies: Set<Family> = [.kolibri1, .maple]
@@ -387,10 +389,16 @@ extension GGUFModelConfig {
     /// 共通の専門家（ffn_*_shexp）を足す系列
     private static let sharedExpertFamilies: Set<Family> = [.qwen2moe, .granitemoe, .deepseek, .ernie45moe, .bailingmoe, .glm4moe,
                                                             .dots1, .qwen35moe, .hunyuanMoE, .bailingmoe2, .exaoneMoE, .hyV3,
-                                                            .afmoe, .flint, .kolibri1]
+                                                            .afmoe, .flint, .kolibri1, .graniteSWA]
+
+    /// 共通の専門家の gate と up が 1 つにまとまっているか（ffn_gate_shexp が無い）
+    static func hasFusedSharedExpert(_ file: GGUFFile, layers: Int) -> Bool {
+        guard let layer = (0..<layers).first(where: { file.has("blk.\($0).ffn_up_shexp.weight") }) else { return false }
+        return !file.has("blk.\(layer).ffn_gate_shexp.weight")
+    }
 
     /// 注意のシンクを使う系列
-    private static let sinkFamilies: Set<Family> = [.gptOSS, .flint]
+    private static let sinkFamilies: Set<Family> = [.gptOSS, .flint, .graniteSWA]
 
     /// LFM2 の形（短い畳み込みの層と注意の層）・Qwen3.5 の形（Gated DeltaNet と、出力にゲートがある注意）の系列
     private static let lfm2Families: Set<Family> = [.lfm2, .lfm2moe]
@@ -488,7 +496,7 @@ extension GGUFModelConfig {
             period = 4
         case .gptOSS:
             period = 2
-        case .flint, .kolibri1, .maple:
+        case .flint, .kolibri1, .maple, .graniteSWA:
             // 層ごとの並び（メタデータにある）
             period = 0
         case .smallthinker:
@@ -521,9 +529,11 @@ extension GGUFModelConfig {
         case .afmoe:
             // 4 層ごとに最後の 1 層（全体を見る層）は回転しない
             return (layer + 1) % 4 != 0
-        case .flint:
-            // 層ごとの並び（メタデータの attention.rope_pattern）
-            guard let flags = file.metadata["flint.attention.rope_pattern"]?.intArray, layer < flags.count else { return true }
+        case .flint, .graniteSWA:
+            // 層ごとの並び（メタデータの attention.rope_pattern。無ければすべての層）
+            guard let flags = file.metadata["\(file.architecture).attention.rope_pattern"]?.intArray, layer < flags.count else {
+                return true
+            }
             return flags[layer] != 0
         case .smallthinker:
             // 直近だけを見る層があるモデルは、4 層ごとに最初の 1 層が回転しない
@@ -586,7 +596,7 @@ extension GGUFModelConfig {
         case .commandR, .cohere2:
             let scale = Float(file.archDouble("logit_scale") ?? 0)
             logitScale = scale == 0 ? 1 : scale
-        case .granite, .granitemoe:
+        case .granite, .granitemoe, .graniteSWA:
             let logit = Float(file.archDouble("logit_scale") ?? 1)
             logitScale = logit == 0 ? 1 : 1 / logit
             let residual = Float(file.archDouble("residual_scale") ?? 0)
@@ -717,8 +727,12 @@ extension GGUFModelConfig {
         try check(file, prefix + "ffn_down_exps.bias", rows: count, columns: d, optional: true)
         if moe.sharedFeedForward > 0, file.has(prefix + "ffn_up_shexp.weight") {
             let shared = moe.sharedFeedForward
-            try check(file, prefix + "ffn_gate_shexp.weight", rows: shared, columns: d)
-            try check(file, prefix + "ffn_up_shexp.weight", rows: shared, columns: d)
+            if file.has(prefix + "ffn_gate_shexp.weight") {
+                try check(file, prefix + "ffn_gate_shexp.weight", rows: shared, columns: d)
+                try check(file, prefix + "ffn_up_shexp.weight", rows: shared, columns: d)
+            } else {
+                try check(file, prefix + "ffn_up_shexp.weight", rows: 2 * shared, columns: d)
+            }
             try check(file, prefix + "ffn_down_shexp.weight", rows: d, columns: shared)
         }
     }

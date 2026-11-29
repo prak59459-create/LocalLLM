@@ -119,6 +119,65 @@ jobs:
           LOCALLLM_COREML_MODELS: ${{ runner.temp }}/models
         run: swift test --filter ContextResizeCoreMLTests
 
+  # iPad の Swift Playgrounds は新しいコンパイラと SDK でビルドするので、いちばん新しい Xcode でも確かめる。
+  # Swift Playgrounds は警告も全部出すので、エラーだけでなく警告（型チェックの時間の目安を除く）が 1 つでもあれば失敗にする
+  app-typecheck-ios-latest:
+    name: App typecheck (newest Xcode)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select the newest Xcode
+        run: |
+          latest=$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)
+          echo "using $latest"
+          sudo xcode-select -s "$latest"
+          xcodebuild -version
+          xcrun --sdk iphonesimulator --show-sdk-version
+
+      - name: Typecheck all app sources against the newest iOS SDK
+        run: |
+          SDK=$(xcrun --sdk iphonesimulator --show-sdk-path)
+          find LocalLLM.swiftpm/Sources/AppModule -name '*.swift' | sort > sources.txt
+          set +e
+          xcrun --sdk iphonesimulator swiftc -typecheck \
+            -sdk "$SDK" \
+            -target arm64-apple-ios18.0-simulator \
+            -swift-version 5 \
+            -parse-as-library \
+            -module-name AppModule \
+            -enable-upcoming-feature MemberImportVisibility \
+            $(cat sources.txt) 2> typecheck.log
+          status=$?
+          set -e
+          echo "----- errors and warnings (count, message) -----"
+          grep -E "(error|warning):" typecheck.log | sed -E 's/^[^:]*:[0-9]+:[0-9]+: //' | sort | uniq -c | sort -rn | head -100 || true
+          echo "----- where -----"
+          grep -E "^/.*(error|warning):" typecheck.log | sed -E 's/^.*Sources\/AppModule\///' | head -300 || true
+          if grep -qE "^/.*(error|warning):" typecheck.log; then
+            echo "::error::The app has compiler errors or warnings with the newest Xcode"
+            exit 1
+          fi
+          exit $status
+
+      - name: Build the Swift Playgrounds app package with xcodebuild (newest Xcode)
+        working-directory: LocalLLM.swiftpm
+        run: |
+          xcodebuild -list > /dev/null || true
+          set +e
+          xcodebuild -scheme LocalLLM -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build > build.log 2>&1
+          status=$?
+          set -e
+          grep -E "BUILD (SUCCEEDED|FAILED)" build.log | tail -2
+          echo "----- errors and warnings -----"
+          grep -E "^/.*(error|warning):" build.log | sed -E 's/^.*Sources\/AppModule\///' | sort -u | head -200 || true
+          if [ $status -ne 0 ]; then tail -80 build.log; exit $status; fi
+          if grep -qE "^/.*Sources/AppModule/.*(error|warning):" build.log; then
+            echo "::error::The app build has errors or warnings with the newest Xcode"
+            exit 1
+          fi
+
   app-typecheck-ios:
     name: App typecheck (iOS SDK)
     runs-on: macos-15
@@ -154,6 +213,11 @@ jobs:
           grep -E "error:" typecheck.log | head -200 || true
           echo "----- all diagnostics -----"
           cat typecheck.log | tail -400
+          # 型チェックの時間の目安のほかに警告があれば失敗にする（Swift Playgrounds に警告が並ぶので）
+          if grep -E "^/.*warning:" typecheck.log | grep -vq "to type-check"; then
+            echo "::error::The app has compiler warnings"
+            exit 1
+          fi
           exit $status
 
       # Swift Playgrounds builds without optimization, so slow-to-typecheck code makes the iPad build slow

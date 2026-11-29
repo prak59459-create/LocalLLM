@@ -14,6 +14,8 @@ struct GGUFModelConfig: Codable, Equatable, Sendable {
         case commandR = "command-r", cohere2, chatglm, glm4, lfm2, qwen35
         case qwen2moe, qwen3moe, olmoe, granitemoe
         case qwen3vlmoe, deepseek, bailingmoe, ernie45moe = "ernie4_5-moe"
+        case glm4moe, dots1, smallthinker, lfm2moe, qwen35moe, hunyuanMoE = "hunyuan-moe", minimaxM2 = "minimax-m2"
+        case bailingmoe2, exaoneMoE = "exaone-moe", hyV3 = "hy_v3", mellum, afmoe, gptOSS = "gpt-oss", flint
         /// Gemma 4 の MTP（先読み）用の小さなモデル。本体の隠れ状態と KV キャッシュを使う
         case gemma4Assistant = "gemma4-assistant"
     }
@@ -183,6 +185,14 @@ struct GGUFModelConfig: Codable, Equatable, Sendable {
         var stateFloats: Int { valueHeads * valueHeadSize * keyHeadSize }
     }
 
+    /// 注意の出力に掛けるゲート（別の行列で入力から計算する: 出力 × f(W · x + バイアス)。AFMoE など）
+    struct AttentionGate: Codable, Equatable, Sendable {
+        /// ゲートがヘッドごとに 1 つ（false なら要素ごと）
+        var perHead = false
+        /// f = softplus（false なら sigmoid）
+        var softplus = false
+    }
+
     /// YaRN（学習時より長い文脈に伸ばす仕組み）の値
     struct YaRN: Codable, Equatable, Sendable {
         var originalContext: Int
@@ -284,11 +294,24 @@ struct GGUFModelConfig: Codable, Equatable, Sendable {
     /// 専門家の混合（MoE。無ければ nil）
     var moe: MoE?
 
+    // MARK: 版 5 で足したもの（無ければ既定の値）
+
+    /// 注意の出力に掛ける、別の行列のゲート（attn_gate。無ければ nil）
+    var attentionGate: AttentionGate?
+    /// 注意のシンク（ヘッドごとの値を softmax の分母にだけ足す。gpt-oss など）
+    var hasAttentionSinks = false
+
     var kvSize: Int { kvHeadCount * headSize }
     var querySize: Int { headCount * headSize }
 
     /// 注意の出力のバイアスがファイルにあっても使わない（ERNIE 4.5。llama.cpp も使わない）
     var dropsAttentionOutputBias: Bool { family == .ernie45 || family == .ernie45moe }
+
+    /// FFN の前の正規化の重みの名前（Seed-OSS・Qwen3.5・GLM-4.5 は post_attention_norm という名前で持つ）
+    var feedForwardNormName: String {
+        let families: Set<Family> = [.seedOSS, .qwen35, .qwen35moe, .glm4moe, .gptOSS]
+        return families.contains(family) ? "post_attention_norm" : "ffn_norm"
+    }
 
     /// 層ごとの形
     var layers: [Layer] {
@@ -365,7 +388,7 @@ struct GGUFModelConfig: Codable, Equatable, Sendable {
         case layerShapes, norm, feedForward, parallelResidual, hasPreNorms, qkNormIsFull, hasValueNorm
         case learnedPositions, residualScale, logitScale, perLayerInputSize, slidingRopeDimensions
         case ropeFactorsOnSlidingLayers, slidingRopeScale, qkNormAfterRope, convolutionLength, yarn
-        case deltaNet, attentionOutputGate, moe, drafterOutputSize
+        case deltaNet, attentionOutputGate, moe, drafterOutputSize, attentionGate, hasAttentionSinks
     }
 
     init(from decoder: Decoder) throws {
@@ -421,5 +444,7 @@ struct GGUFModelConfig: Codable, Equatable, Sendable {
         attentionOutputGate = try c.decodeIfPresent(Bool.self, forKey: .attentionOutputGate) ?? false
         moe = try c.decodeIfPresent(MoE.self, forKey: .moe)
         drafterOutputSize = try c.decodeIfPresent(Int.self, forKey: .drafterOutputSize) ?? 0
+        attentionGate = try c.decodeIfPresent(AttentionGate.self, forKey: .attentionGate)
+        hasAttentionSinks = try c.decodeIfPresent(Bool.self, forKey: .hasAttentionSinks) ?? false
     }
 }

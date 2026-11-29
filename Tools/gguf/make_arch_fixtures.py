@@ -99,6 +99,56 @@ MOE_SPECS = {
                        moe=dict(experts=4, used=2, ff=16, shared=32, shared_key=False)),
     "ernie4_5-moe": dict(o_bias=True, meta={"interleave_moe_layer_step": 1, "leading_dense_block_count": 1},
                          moe=dict(experts=4, used=2, ff=16, shared=24, dense_lead=1, probs_b=True)),
+    # 専門家ごとに sigmoid（選ぶときのバイアス・共通の専門家・先頭のふつうの層・部分的な RoPE）
+    "glm4moe": dict(qkv_bias=True, qk_norm="head", rope_dims=4, ffn_norm_name="post_attention_norm", output=True,
+                    meta={"leading_dense_block_count": 1, "expert_shared_count": 1, "expert_weights_norm": True,
+                          "expert_weights_scale": 2.5, "expert_gating_func": 2},
+                    moe=dict(experts=4, used=2, ff=16, shared=16, dense_lead=1, probs_b=True, shared_key=False)),
+    "dots1": dict(qk_norm="head", kv_heads=HEADS, output=True,
+                  meta={"leading_dense_block_count": 1, "expert_shared_count": 1, "expert_weights_norm": True,
+                        "expert_weights_scale": 2.0, "expert_gating_func": 2},
+                  moe=dict(experts=4, used=2, ff=16, shared=16, dense_lead=1, probs_b=True, shared_key=False)),
+    # q / k の正規化は RoPE のあと
+    "hunyuan-moe": dict(qk_norm="head", moe=dict(experts=4, used=2, dense_sized=True, ff_key=True, shared=24)),
+    # q / k 全体の正規化・部分的な RoPE・sigmoid
+    "minimax-m2": dict(qk_norm="full", rope_dims=4, output=True, meta={"expert_gating_func": 2},
+                       moe=dict(experts=4, used=2, dense_sized=True, ff_key=True, probs_b=True)),
+    # 振り分けは層の入力から・ReLU の専門家
+    "smallthinker": dict(output=True, meta={"expert_gating_func": 1, "expert_weights_scale": 1.0}, moe=dict(experts=4, used=2, ff=16)),
+    # 直近だけを見る層があると、4 層ごとに最初の 1 層が全体を見て RoPE を使わない
+    "smallthinker-swa": dict(arch="smallthinker", layers=5, meta={"attention.sliding_window": 16, "expert_gating_func": 2},
+                             moe=dict(experts=4, used=2, ff=16)),
+    # 専門家の組（2 組から 1 組を選び、その中から 2 つ）
+    "bailingmoe2": dict(qkv="fused", qk_norm="head", output=True,
+                        meta={"leading_dense_block_count": 1, "expert_shared_count": 1, "expert_weights_norm": True,
+                              "expert_weights_scale": 2.5, "expert_gating_func": 2, "expert_group_count": 2,
+                              "expert_group_used_count": 1},
+                        moe=dict(experts=4, used=2, ff=16, shared=16, dense_lead=1, probs_b=True, shared_key=False)),
+    # 直近だけを見る層だけ RoPE を使う（4 層ごとに最後の 1 層が全体を見る）
+    "exaone-moe": dict(qk_norm="head", output=True, layers=5,
+                       meta={"attention.sliding_window": 4, "leading_dense_block_count": 1, "expert_weights_norm": True,
+                             "expert_weights_scale": 1.5, "expert_gating_func": 2},
+                       moe=dict(experts=4, used=2, ff=16, shared=24, dense_lead=1, probs_b=True)),
+    "hy_v3": dict(qk_norm="head", meta={"expert_weights_norm": True, "expert_weights_scale": 1.5},
+                  moe=dict(experts=4, used=2, ff=16, shared=24, dense_lead=1, probs_b=True, probs_b_name="exp_probs_b")),
+    "mellum": dict(qk_norm="head", output=True, moe=dict(experts=4, used=2, ff=16)),
+    "mellum-swa": dict(arch="mellum", qk_norm="head", output=True, layers=5, meta={"attention.sliding_window": 4},
+                       moe=dict(experts=4, used=2, ff=16)),
+    # 注意の出力 × sigmoid(attn_gate · x)・前後の正規化・埋め込み × √d・4 層ごとに全体を見る層（RoPE なし）
+    "afmoe": dict(qk_norm="head", post_norms=True, attn_gate=True, layers=5,
+                  meta={"attention.sliding_window": 4, "leading_dense_block_count": 1, "expert_shared_count": 1,
+                        "expert_gating_func": 2, "expert_weights_norm": True, "expert_weights_scale": 2.826},
+                  moe=dict(experts=4, used=2, ff=16, shared=16, dense_lead=1, probs_b=True, shared_key=False)),
+    # 注意のシンク・2 層ごとに直近だけを見る層・q k v o のバイアス・振り分けと専門家ごとのバイアス・gpt-oss の SwiGLU
+    "gpt-oss": dict(qkv_bias=True, o_bias=True, ffn_norm_name="post_attention_norm", output=True, sinks=True, layers=4,
+                    meta={"attention.sliding_window": 4},
+                    moe=dict(experts=4, used=2, ff=16, router_bias=True, expert_bias=True)),
+    # 注意のシンク・層ごとの直近を見る並びと RoPE の並び
+    "flint": dict(qk_norm="head", output=True, sinks=True, layers=5,
+                  meta={"attention.sliding_window": 4, "attention.sliding_window_pattern": [1, 1, 0, 1, 0],
+                        "attention.rope_pattern": [1, 1, 0, 1, 1], "leading_dense_block_count": 1, "expert_shared_count": 1,
+                        "expert_weights_norm": True, "expert_gating_func": 2, "expert_weights_scale": 1.5},
+                  moe=dict(experts=4, used=2, ff=16, shared=24, dense_lead=1, probs_b=True)),
 }
 
 
@@ -166,8 +216,8 @@ def build(name, spec, path, seed):
     if moe:
         w.add_uint32(f"{arch}.expert_count", moe["experts"])
         w.add_uint32(f"{arch}.expert_used_count", moe["used"])
-        if not dense_sized:
-            w.add_uint32(f"{arch}.expert_feed_forward_length", moe["ff"])
+        if not dense_sized or moe.get("ff_key"):
+            w.add_uint32(f"{arch}.expert_feed_forward_length", FF if dense_sized else moe["ff"])
         if moe.get("shared") and moe.get("shared_key", True):
             w.add_uint32(f"{arch}.expert_shared_feed_forward_length", moe["shared"])
     for key, value in spec["meta"].items():
@@ -220,6 +270,10 @@ def build(name, spec, path, seed):
         w.add_tensor(p + "attn_output.weight", mat(DIM, q))
         if spec["o_bias"]:
             w.add_tensor(p + "attn_output.bias", bias(DIM))
+        if spec.get("attn_gate"):
+            w.add_tensor(p + "attn_gate.weight", mat(q, DIM))
+        if spec.get("sinks"):
+            w.add_tensor(p + "attn_sinks.weight", (0.8 * rng.standard_normal(heads[i])).astype(np.float32))
         if spec["qk_norm"] == "head":
             w.add_tensor(p + "attn_q_norm.weight", norm(head_dim))
             w.add_tensor(p + "attn_k_norm.weight", norm(head_dim))
@@ -242,7 +296,7 @@ def build(name, spec, path, seed):
             if moe.get("router_bias"):
                 w.add_tensor(p + "ffn_gate_inp.bias", bias(e))
             if moe.get("probs_b"):
-                w.add_tensor(p + "exp_probs_b.bias", (0.3 * rng.standard_normal(e)).astype(np.float32))
+                w.add_tensor(p + moe.get("probs_b_name", "exp_probs_b.bias"), (0.3 * rng.standard_normal(e)).astype(np.float32))
             if moe.get("merged"):
                 w.add_tensor(p + "ffn_gate_up_exps.weight", np.stack([np.concatenate([mat(f, DIM), mat(f, DIM)]) for _ in range(e)]))
             else:
@@ -356,8 +410,44 @@ def build_gemma4(path, seed):
     w.close()
 
 
-def build_lfm2(path, seed):
-    """LFM2: 注意の層と、短い畳み込みの層が混ざる（KV のヘッドが 0 の層が畳み込み）"""
+def add_moe_meta(w, arch, moe):
+    w.add_uint32(f"{arch}.expert_count", moe["experts"])
+    w.add_uint32(f"{arch}.expert_used_count", moe["used"])
+    w.add_uint32(f"{arch}.expert_feed_forward_length", moe["ff"])
+    if moe.get("shared"):
+        w.add_uint32(f"{arch}.expert_shared_feed_forward_length", moe["shared"])
+    for key, value in moe.get("meta", {}).items():
+        if isinstance(value, bool):
+            w.add_bool(f"{arch}.{key}", value)
+        elif isinstance(value, int):
+            w.add_uint32(f"{arch}.{key}", value)
+        else:
+            w.add_float32(f"{arch}.{key}", value)
+
+
+def add_moe_ffn(w, rng, p, moe, mat):
+    """専門家の FFN の重み（LFM2・Qwen3.5 の形の MoE）"""
+    e, f = moe["experts"], moe["ff"]
+    w.add_tensor(p + "ffn_gate_inp.weight", mat(e, DIM))
+    if moe.get("probs_b"):
+        w.add_tensor(p + "exp_probs_b.bias", (0.3 * rng.standard_normal(e)).astype(np.float32))
+    if moe.get("merged"):
+        w.add_tensor(p + "ffn_gate_up_exps.weight", np.stack([np.concatenate([mat(f, DIM), mat(f, DIM)]) for _ in range(e)]))
+    else:
+        w.add_tensor(p + "ffn_gate_exps.weight", np.stack([mat(f, DIM) for _ in range(e)]))
+        w.add_tensor(p + "ffn_up_exps.weight", np.stack([mat(f, DIM) for _ in range(e)]))
+    w.add_tensor(p + "ffn_down_exps.weight", np.stack([mat(DIM, f) for _ in range(e)]))
+    if moe.get("shared"):
+        sf = moe["shared"]
+        w.add_tensor(p + "ffn_gate_shexp.weight", mat(sf, DIM))
+        w.add_tensor(p + "ffn_up_shexp.weight", mat(sf, DIM))
+        w.add_tensor(p + "ffn_down_shexp.weight", mat(DIM, sf))
+        if moe.get("shared_gate"):
+            w.add_tensor(p + "ffn_gate_inp_shexp.weight", (0.5 * rng.standard_normal(DIM)).astype(np.float32))
+
+
+def build_lfm2(path, seed, arch="lfm2", moe=None):
+    """LFM2: 注意の層と、短い畳み込みの層が混ざる（KV のヘッドが 0 の層が畳み込み）。moe があれば先頭の層のほかは MoE"""
     rng = np.random.default_rng(seed)
     layers, length = 4, 3
     kv_heads = [0, 0, KV_HEADS, 0]
@@ -369,7 +459,6 @@ def build_lfm2(path, seed):
     def norm(size):
         return (1.0 + 0.2 * rng.standard_normal(size)).astype(np.float32)
 
-    arch = "lfm2"
     w = gguf.GGUFWriter(path, arch)
     w.add_name(f"tiny test model {seed}")
     w.add_context_length(CONTEXT)
@@ -381,6 +470,8 @@ def build_lfm2(path, seed):
     w.add_layer_norm_rms_eps(1e-5)
     w.add_rope_freq_base(1000000.0)
     w.add_uint32(f"{arch}.shortconv.l_cache", length)
+    if moe:
+        add_moe_meta(w, arch, moe)
     w.add_file_type(0)
     tiny_vocab(w)
     w.add_tensor("token_embd.weight", mat(VOCAB, DIM, 1.0))
@@ -401,6 +492,9 @@ def build_lfm2(path, seed):
             w.add_tensor(p + "attn_k_norm.weight", norm(head_dim))
             w.add_tensor(p + "attn_output.weight", mat(DIM, DIM))
         w.add_tensor(p + "ffn_norm.weight", norm(DIM))
+        if moe and i >= moe.get("dense_lead", 0):
+            add_moe_ffn(w, rng, p, moe, mat)
+            continue
         w.add_tensor(p + "ffn_gate.weight", mat(FF, DIM))
         w.add_tensor(p + "ffn_up.weight", mat(FF, DIM))
         w.add_tensor(p + "ffn_down.weight", mat(DIM, FF))
@@ -410,8 +504,9 @@ def build_lfm2(path, seed):
     w.close()
 
 
-def build_qwen35(path, seed):
-    """Qwen3.5: 3 層ごとに Gated DeltaNet（線形の注意 + 状態）、4 層目が普通の注意（出力にゲート、部分的な RoPE）"""
+def build_qwen35(path, seed, arch="qwen35", moe=None):
+    """Qwen3.5: 3 層ごとに Gated DeltaNet（線形の注意 + 状態）、4 層目が普通の注意（出力にゲート、部分的な RoPE）。
+    moe があれば、どの層の FFN も MoE"""
     rng = np.random.default_rng(seed)
     layers, interval = 5, 4
     head_dim, rot = 8, 4
@@ -426,7 +521,6 @@ def build_qwen35(path, seed):
     def norm(size):
         return (1.0 + 0.2 * rng.standard_normal(size)).astype(np.float32)
 
-    arch = "qwen35"
     w = gguf.GGUFWriter(path, arch)
     w.add_name(f"tiny test model {seed}")
     w.add_context_length(CONTEXT)
@@ -447,6 +541,8 @@ def build_qwen35(path, seed):
     w.add_uint32(f"{arch}.ssm.time_step_rank", v_heads)
     w.add_uint32(f"{arch}.ssm.inner_size", inner)
     w.add_uint32(f"{arch}.full_attention_interval", interval)
+    if moe:
+        add_moe_meta(w, arch, moe)
     w.add_file_type(0)
     tiny_vocab(w)
     w.add_tensor("token_embd.weight", mat(VOCAB, DIM, 1.0))
@@ -472,6 +568,9 @@ def build_qwen35(path, seed):
             w.add_tensor(p + "attn_q_norm.weight", norm(head_dim))
             w.add_tensor(p + "attn_k_norm.weight", norm(head_dim))
             w.add_tensor(p + "attn_output.weight", mat(DIM, HEADS * head_dim))
+        if moe:
+            add_moe_ffn(w, rng, p, moe, mat)
+            continue
         w.add_tensor(p + "ffn_gate.weight", mat(FF, DIM))
         w.add_tensor(p + "ffn_up.weight", mat(FF, DIM))
         w.add_tensor(p + "ffn_down.weight", mat(DIM, FF))
@@ -482,6 +581,14 @@ def build_qwen35(path, seed):
 
 
 SPECIAL = {"gemma4": build_gemma4, "lfm2": build_lfm2, "qwen35": build_qwen35}
+
+# 特別な形の MoE（SPECIAL の形に専門家を足したもの）
+SPECIAL_MOE = {
+    "lfm2moe": lambda path, seed: build_lfm2(path, seed, arch="lfm2moe", moe=dict(
+        experts=4, used=2, ff=16, probs_b=True, dense_lead=1, meta={"leading_dense_block_count": 1, "expert_gating_func": 2})),
+    "qwen35moe": lambda path, seed: build_qwen35(path, seed, arch="qwen35moe", moe=dict(
+        experts=4, used=2, ff=16, shared=24, shared_gate=True, merged=True)),
+}
 
 
 def reference_or_error(path, tokens):
@@ -502,7 +609,7 @@ def reference_or_error(path, tokens):
 
 
 def main():
-    every = list(SPECS) + list(SPECIAL) + list(MOE_SPECS)
+    every = list(SPECS) + list(SPECIAL) + list(MOE_SPECS) + list(SPECIAL_MOE)
     names = sys.argv[1:] or every
     rng = np.random.default_rng(7)
     failed = []
@@ -511,8 +618,8 @@ def main():
         if name not in names:
             continue
         path = os.path.join(OUT, f"tiny-{name}.gguf")
-        if name in SPECIAL:
-            SPECIAL[name](path, seed=2000 + index)
+        if name in SPECIAL or name in SPECIAL_MOE:
+            {**SPECIAL, **SPECIAL_MOE}[name](path, seed=2000 + index)
         else:
             build(name, {**SPECS, **MOE_SPECS}[name], path, seed=2000 + index)
         logits, error = reference_or_error(path, tokens)

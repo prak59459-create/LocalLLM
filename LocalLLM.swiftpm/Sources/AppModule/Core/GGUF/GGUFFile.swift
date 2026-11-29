@@ -126,7 +126,7 @@ enum GGUFTensorType: UInt32, Sendable, CaseIterable {
     case q2_K = 10, q3_K = 11, q4_K = 12, q5_K = 13, q6_K = 14, q8_K = 15
     case iq2_XXS = 16, iq2_XS = 17, iq3_XXS = 18, iq1_S = 19, iq4_NL = 20, iq3_S = 21, iq2_S = 22, iq4_XS = 23
     case i8 = 24, i16 = 25, i32 = 26, i64 = 27, f64 = 28, iq1_M = 29, bf16 = 30
-    case tq1_0 = 34, tq2_0 = 35
+    case tq1_0 = 34, tq2_0 = 35, mxfp4 = 39
 
     /// 1 ブロックの要素数とバイト数
     var block: (elements: Int, bytes: Int) {
@@ -150,6 +150,7 @@ enum GGUFTensorType: UInt32, Sendable, CaseIterable {
         case .iq3_XXS: return (256, 98)
         case .iq1_S: return (256, 50)
         case .iq4_NL: return (32, 18)
+        case .mxfp4: return (32, 17)
         case .iq3_S: return (256, 110)
         case .iq2_S: return (256, 82)
         case .iq4_XS: return (256, 136)
@@ -190,6 +191,7 @@ enum GGUFTensorType: UInt32, Sendable, CaseIterable {
         case .iq1_M: return "IQ1_M"
         case .iq4_NL: return "IQ4_NL"
         case .iq4_XS: return "IQ4_XS"
+        case .mxfp4: return "MXFP4"
         case .i8: return "I8"
         case .i16: return "I16"
         case .i32: return "I32"

@@ -43,6 +43,7 @@ enum GGUFQuant {
         case .q5_1: decode = q5_1
         case .q8_0: decode = q8_0
         case .iq4_NL: decode = iq4_NL
+        case .mxfp4: decode = mxfp4
         default: throw GGUFError.unsupportedTensorType(type.name)
         }
         for index in 0..<blocks { decode(bytes + index * size, output + index * 32) }
@@ -117,6 +118,23 @@ enum GGUFQuant {
             let byte = Int(qs[j])
             y[j] = Float((byte & 0xF) - 8) * d
             y[j + 16] = Float((byte >> 4) - 8) * d
+        }
+    }
+
+    /// MXFP4（gpt-oss）: 共通の指数 e（E8M0）と、4 ビットの E2M1 が 32 個。値 = 表[q] × 2^(e − 128)（表は 2 倍した値）
+    private static let mxfp4Values: [Float] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12]
+
+    private static func mxfp4(_ p: Source, _ y: Output) {
+        let e = UInt32(p[0])
+        // llama.cpp の GGML_E8M0_TO_FP32_HALF（e が 0・1 のときは非正規化数）
+        let d = Float(bitPattern: e < 2 ? (0x0020_0000 << e) : (e - 1) << 23)
+        let qs = p + 1
+        mxfp4Values.withUnsafeBufferPointer { table in
+            for j in 0..<16 {
+                let byte = Int(qs[j])
+                y[j] = table[byte & 0xF] * d
+                y[j + 16] = table[byte >> 4] * d
+            }
         }
     }
 

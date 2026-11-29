@@ -47,8 +47,8 @@ final class GGUFModel: GGUFEvaluator {
     private let scores = GGUFBuffer(), perLayerInputs = GGUFBuffer(), perLayerTokens = GGUFBuffer(), perLayerWork = GGUFBuffer()
     private let angles = GGUFBuffer()
     private let routerBuffer = GGUFBuffer(), gathered = GGUFBuffer(), expertOut = GGUFBuffer()
-    /// 層の入力から先に計算しておく振り分けの値（SmallThinker）
-    private let earlyRouter = GGUFBuffer()
+    /// 層の入力から先に計算しておく振り分けの値（SmallThinker）と、注意の出力のゲート（AFMoE など）
+    private let earlyRouter = GGUFBuffer(), attentionGateBuffer = GGUFBuffer()
 
     /// 1 トークンで使う専門家の数を、モデルの既定から変える（MoE だけ。nil なら既定）。
     /// 少なくすると速く・メモリの読み込みも減るが、答えの質は下がる
@@ -423,7 +423,27 @@ final class GGUFModel: GGUFEvaluator {
             // 出力 × sigmoid(ゲート)
             for index in 0..<(n * q) { attention[index] *= 1 / (1 + Foundation.exp(-outputGate[index])) }
         }
+        if let matrix = layer.attentionGate, let gate = config.attentionGate {
+            applyAttentionGate(matrix, bias: layer.attentionGateBias, gate: gate, shape: shape, input: input, count: n, into: attention)
+        }
         linear(layer.output, bias: layer.outputBias, input: attention, count: n, output: out)
+    }
+
+    /// 注意の出力 × f(W · x + ヘッドごとのバイアス)（AFMoE など。f は sigmoid か softplus、要素ごとかヘッドごと）
+    private func applyAttentionGate(_ matrix: GGUFMatrix, bias: In?, gate: GGUFModelConfig.AttentionGate, shape: GGUFModelConfig.Layer,
+                                    input: In, count n: Int, into attention: Out) {
+        let q = shape.querySize, size = shape.headSize, rows = matrix.rows
+        let values = attentionGateBuffer.reserve(n * rows)
+        linear(matrix, bias: nil, input: input, count: n, output: values)
+        for token in 0..<n {
+            for index in 0..<q {
+                let head = index / size
+                var g = rows == q ? values[token * q + index] : values[token * rows + head]
+                if let bias { g += bias[head] }
+                let f = gate.softplus ? GGUFExperts.softplus(g) : 1 / (1 + Foundation.exp(-g))
+                attention[token * q + index] *= f
+            }
+        }
     }
 
     /// Gated DeltaNet の層（Qwen3.5）
@@ -526,7 +546,11 @@ final class GGUFModel: GGUFEvaluator {
                 let row = score + index * total
                 let visible = position - first + 1
                 if config.attentionSoftcap > 0 { GGUFKernels.softcap(row + first, count: visible, cap: config.attentionSoftcap) }
-                GGUFKernels.softmax(row + first, count: visible)
+                if let sinks = layers[layer].attentionSinks {
+                    GGUFKernels.softmax(row + first, count: visible, sink: sinks[head])
+                } else {
+                    GGUFKernels.softmax(row + first, count: visible)
+                }
                 // 見えない位置（窓より前・自分より後ろ）は 0
                 if first > 0 { MiniVector.fillZero(row, first) }
                 if position + 1 < total { MiniVector.fillZero(row + position + 1, total - position - 1) }

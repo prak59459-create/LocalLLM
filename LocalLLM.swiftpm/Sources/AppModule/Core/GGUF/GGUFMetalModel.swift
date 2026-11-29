@@ -108,6 +108,11 @@ final class GGUFMetalModel: GGUFEvaluator {
         var delta: DeltaWeights?
         /// 専門家の混合（MoE）の層の重み（このとき gate・up・down は使わない）
         var experts: Experts?
+        /// 注意の出力のゲート（attn_gate。AFMoE など）と、そのヘッドごとのバイアス（vectors の中の位置）
+        var attentionGate: Weights?
+        var attentionGateBias: Int?
+        /// 注意のシンク（ヘッドごと。vectors の中の位置）
+        var attentionSinks: Int?
     }
 
     /// 専門家の重み（gate・up・down のどれか。GPU から読む面）
@@ -339,7 +344,8 @@ final class GGUFMetalModel: GGUFEvaluator {
         stagedKeys = try Self.floats(device, capacity * widestKV)
         stagedValues = try Self.floats(device, capacity * widestKV)
         queryGate = try Self.floats(device, config.attentionOutputGate ? capacity * 2 * q : 4)
-        outputGate = try Self.floats(device, config.attentionOutputGate ? capacity * q : 4)
+        let gated = config.attentionOutputGate || config.attentionGate != nil
+        outputGate = try Self.floats(device, gated ? capacity * q : 4)
         scoresCapacity = 64 * 1024
         scores = try Self.floats(device, scoresCapacity)
         vectors = try Self.floats(device, 4)
@@ -534,7 +540,7 @@ final class GGUFMetalModel: GGUFEvaluator {
         } else {
             matrices += [source.up, source.down]
         }
-        matrices += [source.key, source.value, source.gate, source.inputGate, source.projection].compactMap { $0 }
+        matrices += [source.key, source.value, source.gate, source.inputGate, source.projection, source.attentionGate].compactMap { $0 }
         if let delta = source.delta { matrices += [delta.outputGate, delta.beta, delta.alpha] }
         layerSpans.append(Self.spans(matrices.flatMap(\.regions)))
         let shape = shapes[index]
@@ -570,7 +576,10 @@ final class GGUFMetalModel: GGUFEvaluator {
             outputScale: source.outputScale,
             convolutionKernel: shape.deltaNet ? nil : source.convolutionKernel.map { pooled($0, d * config.convolutionLength) },
             delta: try deltaWeights(source),
-            experts: experts)
+            experts: experts,
+            attentionGate: try source.attentionGate.map { try weights($0, bias: nil) },
+            attentionGateBias: source.attentionGateBias.map { pooled($0, shape.headCount) },
+            attentionSinks: source.attentionSinks.map { pooled($0, shape.headCount) })
     }
 
     /// 専門家の混合の層の重みを GPU から読めるようにする
@@ -1604,8 +1613,10 @@ final class GGUFMetalModel: GGUFEvaluator {
         let rows = n * heads
         let scoreBindings: [Binding] = [(queries, 0), (keyBuffer, 0), (scores, 0)]
         run(cacheInHalf ? .attentionScoresHalf : .attentionScores, encoder, scoreBindings, arguments, width: start + n, height: rows)
-        let softmaxBindings: [Binding] = [(scores, 0)]
-        run(.attentionSoftmax, encoder, softmaxBindings, arguments, groups: rows, threads: Self.rowThreads(4 * (start + n)))
+        let softmaxBindings: [Binding] = [(scores, 0), vector(layer.attentionSinks)]
+        var softmaxArguments = arguments
+        if layer.attentionSinks != nil { softmaxArguments.flags |= 1 }
+        run(.attentionSoftmax, encoder, softmaxBindings, softmaxArguments, groups: rows, threads: Self.rowThreads(4 * (start + n)))
         let combineBindings: [Binding] = [(scores, 0), (valueBuffer, 0), (attended, 0)]
         let quads = size / 4
         run(cacheInHalf ? .attentionCombineHalf : .attentionCombine, encoder, combineBindings, arguments, groups: rows,
@@ -1614,6 +1625,18 @@ final class GGUFMetalModel: GGUFEvaluator {
             var gate = GGUFMetalArgs()
             gate.count = UInt32(n * q)
             run(.sigmoidGate, encoder, [(attended, 0), (outputGate, 0)], gate, width: n * q)
+        }
+        if let gate = layer.attentionGate, let kind = config.attentionGate {
+            // AFMoE など: 注意の出力 × f(attn_gate · x)
+            linear(encoder, gate, input: input, inStride: d, count: n, output: outputGate, outStride: gate.rows)
+            var arguments = GGUFMetalArgs()
+            arguments.count = UInt32(n * q)
+            arguments.size = UInt32(size)
+            arguments.heads = UInt32(heads)
+            arguments.columns = UInt32(gate.rows)
+            if kind.softplus { arguments.flags |= 8192 }
+            if layer.attentionGateBias != nil { arguments.flags |= 16384 }
+            run(.attentionGate, encoder, [(attended, 0), (outputGate, 0), vector(layer.attentionGateBias)], arguments, width: n * q)
         }
 
         linear(encoder, layer.output, input: attended, inStride: q, count: n, output: projected, outStride: d)
@@ -2105,7 +2128,7 @@ extension GGUFMetalModel: GGUFSpeculativeEvaluator {
         let heads = shape.headCount
         run(cacheInHalf ? .attentionScoresHalf : .attentionScores, encoder, [(drafter.queries, 0), (keyBuffer, 0), (scores, 0)],
             arguments, width: position, height: heads)
-        run(.attentionSoftmax, encoder, [(scores, 0)], arguments, groups: heads, threads: Self.rowThreads(4 * position))
+        run(.attentionSoftmax, encoder, [(scores, 0), vector(nil)], arguments, groups: heads, threads: Self.rowThreads(4 * position))
         let quads = shape.headSize / 4
         run(cacheInHalf ? .attentionCombineHalf : .attentionCombine, encoder, [(scores, 0), (valueBuffer, 0), (drafter.attended, 0)],
             arguments, groups: heads, threads: quads * max(1, 256 / quads))

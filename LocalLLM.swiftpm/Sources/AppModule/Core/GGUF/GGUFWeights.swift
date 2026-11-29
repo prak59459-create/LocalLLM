@@ -66,14 +66,19 @@ struct GGUFLayerWeights {
     var delta: GGUFDeltaNetWeights?
     /// 専門家の混合（MoE）の FFN（このとき up・down は使わない）
     var moe: GGUFMoEWeights?
+    /// 注意の出力のゲート（attn_gate。AFMoE など）と、そのヘッドごとのバイアス
+    var attentionGate: GGUFMatrix?
+    var attentionGateBias: UnsafePointer<Float>?
+    /// 注意のシンク（ヘッドごと。gpt-oss など）
+    var attentionSinks: UnsafePointer<Float>?
 
     static func load(_ index: Int, store: GGUFWeightStore, config: GGUFModelConfig) throws -> GGUFLayerWeights {
         let prefix = "blk.\(index)."
         let shape = config.layers[index]
         let q = shape.querySize, kv = shape.kvSize, ff = shape.feedForwardSize
         let ownsCache = shape.kvLayer == index
-        if shape.convolution { return try loadConvolution(prefix: prefix, store: store, config: config) }
-        if shape.deltaNet { return try loadDeltaNet(prefix: prefix, store: store, config: config, size: ff) }
+        if shape.convolution { return try loadConvolution(prefix: prefix, store: store, config: config, moe: shape.moe) }
+        if shape.deltaNet { return try loadDeltaNet(prefix: prefix, store: store, config: config, moe: shape.moe) }
         var query: GGUFMatrix, key: GGUFMatrix?, value: GGUFMatrix?
         var queryBias: UnsafePointer<Float>?, keyBias: UnsafePointer<Float>?, valueBias: UnsafePointer<Float>?
         if store.has(prefix + "attn_qkv.weight") {
@@ -123,34 +128,52 @@ struct GGUFLayerWeights {
             weights.perLayerPostNorm = try store.requiredVector(prefix + "post_norm.weight")
         }
         if let scale = store.vector(prefix + "layer_output_scale.weight") { weights.outputScale = scale[0] }
+        if config.hasAttentionSinks { weights.attentionSinks = store.vector(prefix + "attn_sinks.weight") }
+        if config.attentionGate != nil, store.has(prefix + "attn_gate.weight") {
+            weights.attentionGate = try store.matrix(prefix + "attn_gate.weight")
+            weights.attentionGateBias = store.vector(prefix + "attn_gate.bias")
+        }
         return weights
     }
 
+    /// FFN の up・down と専門家（MoE の層は、up・down に専門家の行列を入れておく。使わない）
+    private static func feedForwardMatrices(prefix: String, store: GGUFWeightStore, moe: Bool) throws
+        -> (up: GGUFMatrix, down: GGUFMatrix, experts: GGUFMoEWeights?) {
+        if moe {
+            let experts = try GGUFMoEWeights(prefix: prefix, store: store)
+            return (experts.up, experts.down, experts)
+        }
+        return (try store.matrix(prefix + "ffn_up.weight"), try store.matrix(prefix + "ffn_down.weight"), nil)
+    }
+
     /// 短い畳み込みの層（LFM2）
-    private static func loadConvolution(prefix: String, store: GGUFWeightStore, config: GGUFModelConfig) throws -> GGUFLayerWeights {
+    private static func loadConvolution(prefix: String, store: GGUFWeightStore, config: GGUFModelConfig, moe: Bool) throws
+        -> GGUFLayerWeights {
+        let ffn = try feedForwardMatrices(prefix: prefix, store: store, moe: moe)
         var weights = GGUFLayerWeights(
             query: try store.matrix(prefix + "shortconv.in_proj.weight"),
             output: try store.matrix(prefix + "shortconv.out_proj.weight"),
-            up: try store.matrix(prefix + "ffn_up.weight"),
-            down: try store.matrix(prefix + "ffn_down.weight"))
+            up: ffn.up, down: ffn.down)
         weights.attentionNorm = try store.requiredVector(prefix + "attn_norm.weight")
         weights.feedForwardNorm = try store.requiredVector(prefix + "ffn_norm.weight")
-        weights.gate = try store.matrix(prefix + "ffn_gate.weight")
+        if ffn.experts == nil { weights.gate = try store.matrix(prefix + "ffn_gate.weight") }
+        weights.moe = ffn.experts
         weights.convolutionKernel = try store.requiredVector(prefix + "shortconv.conv.weight")
         return weights
     }
 
     /// Gated DeltaNet の層（Qwen3.5）
-    private static func loadDeltaNet(prefix: String, store: GGUFWeightStore, config: GGUFModelConfig, size ff: Int) throws
+    private static func loadDeltaNet(prefix: String, store: GGUFWeightStore, config: GGUFModelConfig, moe: Bool) throws
         -> GGUFLayerWeights {
+        let ffn = try feedForwardMatrices(prefix: prefix, store: store, moe: moe)
         var weights = GGUFLayerWeights(
             query: try store.matrix(prefix + "attn_qkv.weight"),
             output: try store.matrix(prefix + "ssm_out.weight"),
-            up: try store.matrix(prefix + "ffn_up.weight"),
-            down: try store.matrix(prefix + "ffn_down.weight"))
+            up: ffn.up, down: ffn.down)
         weights.attentionNorm = try store.requiredVector(prefix + "attn_norm.weight")
         weights.feedForwardNorm = try store.requiredVector(prefix + "post_attention_norm.weight")
-        weights.gate = try store.matrix(prefix + "ffn_gate.weight")
+        if ffn.experts == nil { weights.gate = try store.matrix(prefix + "ffn_gate.weight") }
+        weights.moe = ffn.experts
         weights.convolutionKernel = try store.requiredVector(prefix + "ssm_conv1d.weight")
         weights.delta = GGUFDeltaNetWeights(
             outputGate: try store.matrix(prefix + "attn_gate.weight"),
@@ -172,8 +195,7 @@ struct GGUFLayerWeights {
         } else {
             attentionNorm = store.vector(prefix + "attn_norm.weight")
             attentionNormBias = store.vector(prefix + "attn_norm.bias")
-            // Seed-OSS・Qwen3.5 は FFN の前の正規化を post_attention_norm という名前で持つ
-            let name = config.family == .seedOSS || config.family == .qwen35 ? "post_attention_norm" : "ffn_norm"
+            let name = config.feedForwardNormName
             feedForwardNorm = store.vector(prefix + name + ".weight")
             feedForwardNormBias = store.vector(prefix + name + ".bias")
         }
@@ -237,7 +259,8 @@ struct GGUFMoEWeights {
     init(prefix: String, store: GGUFWeightStore) throws {
         router = try store.matrix(prefix + "ffn_gate_inp.weight")
         routerBias = store.vector(prefix + "ffn_gate_inp.bias")
-        selectionBias = store.vector(prefix + "exp_probs_b.bias")
+        // HY V3 は .bias の付かない名前
+        selectionBias = store.vector(prefix + "exp_probs_b.bias") ?? store.vector(prefix + "exp_probs_b")
         if store.has(prefix + "ffn_gate_up_exps.weight") {
             gate = try store.matrix(prefix + "ffn_gate_up_exps.weight")
             up = gate

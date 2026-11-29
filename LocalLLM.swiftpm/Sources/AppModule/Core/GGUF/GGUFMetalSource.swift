@@ -78,6 +78,7 @@ enum GGUFMetalSource {
         /// 注意の出力のゲート（Qwen3.5）
         case splitQueryGate = "split_query_gate"
         case sigmoidGate = "sigmoid_gate"
+        case attentionGate = "attention_gate"
         case scaleAdd = "scale_add"
         case gatedActivation = "gated_activation"
         case convolutionPrepare = "convolution_prepare"
@@ -1347,8 +1348,10 @@ enum GGUFMetalSource {
     template [[host_name("attention_scores_half")]] kernel attention_scores_half_t attention_scores_t<half>;
 
     // スコアを重み（合計 1）にする。threadgroup = トークン × ヘッドの 1 行で、見える位置をスレッド全部で分ける
+    // flags の 1 があれば、ヘッドごとのシンク（sinks[ヘッド]）を分母にだけ足す（gpt-oss など）
     kernel void attention_softmax(device float *scores [[buffer(0)]],
-                                  constant Args &a [[buffer(1)]],
+                                  device const float *sinks [[buffer(1)]],
+                                  constant Args &a [[buffer(2)]],
                                   uint row [[threadgroup_position_in_grid]],
                                   uint tid [[thread_position_in_threadgroup]],
                                   uint threads [[threads_per_threadgroup]],
@@ -1359,16 +1362,21 @@ enum GGUFMetalSource {
         uint position = a.start + row / a.heads;
         uint first = first_visible(position, a.window);
         device float *weights = scores + row * a.total;
+        bool sink = (a.flags & 1u) != 0u;
+        float sinkValue = sink ? sinks[row % a.heads] : 0.0f;
         float peak = -3.0e38f;
         for (uint t = first + tid; t <= position; t += threads) { peak = max(peak, weights[t]); }
         peak = group_max(peak, shared, lane, simd, simds);
+        if (sink) { peak = max(peak, sinkValue); }
         float sum = 0.0f;
         for (uint t = first + tid; t <= position; t += threads) {
             float e = exp(weights[t] - peak);
             weights[t] = e;
             sum += e;
         }
-        float inverse = 1.0f / group_sum(sum, shared, lane, simd, simds);
+        float total = group_sum(sum, shared, lane, simd, simds);
+        if (sink) { total += exp(sinkValue - peak); }
+        float inverse = 1.0f / total;
         for (uint t = first + tid; t <= position; t += threads) { weights[t] *= inverse; }
     }
 
@@ -1603,6 +1611,25 @@ enum GGUFMetalSource {
                              uint gid [[thread_position_in_grid]]) {
         if (gid >= a.count) { return; }
         x[gid] *= 1.0f / (1.0f + exp(-gate[gid]));
+    }
+
+    // 注意の出力 × f(ゲート + ヘッドごとのバイアス)（AFMoE など。ゲートは別の行列で入力から計算したもの）。gid = 要素（count 個）。
+    // size = ヘッドの大きさ、heads = ヘッドの数、columns = ゲートの 1 トークンの数（q なら要素ごと、ヘッドの数ならヘッドごと）、
+    // flags: 8192 = f は softplus（ほかは sigmoid）、16384 = ヘッドごとのバイアス
+    kernel void attention_gate(device float *x [[buffer(0)]],
+                               device const float *gate [[buffer(1)]],
+                               device const float *bias [[buffer(2)]],
+                               constant Args &a [[buffer(3)]],
+                               uint gid [[thread_position_in_grid]]) {
+        if (gid >= a.count) { return; }
+        uint q = a.heads * a.size;
+        uint token = gid / q;
+        uint i = gid % q;
+        uint head = i / a.size;
+        float g = a.columns == q ? gate[token * q + i] : gate[token * a.columns + head];
+        if ((a.flags & 16384u) != 0u) { g += bias[head]; }
+        float f = ((a.flags & 8192u) != 0u) ? (g > 20.0f ? g : log(1.0f + exp(g))) : 1.0f / (1.0f + exp(-g));
+        x[gid] *= f;
     }
 
     // gate = act(gate) × up（flags に 128 があれば up と掛けない）。gid = 要素。

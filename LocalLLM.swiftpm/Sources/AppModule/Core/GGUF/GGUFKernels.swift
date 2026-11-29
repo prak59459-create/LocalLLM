@@ -197,8 +197,7 @@ enum GGUFKernels {
     private static func multiply(input: In, count: Int, weights: In, rows: Int, columns: Int, output: Out, stride: Int) {
         #if canImport(Accelerate)
         if count == 1 {
-            cblas_sgemv(CblasRowMajor, CblasNoTrans, Int32(rows), Int32(columns), 1, weights, Int32(columns),
-                        input, 1, 0, output, 1)
+            MiniMatrix.gemv(weights, rows: rows, columns: columns, x: input, into: output)
             return
         }
         #endif
@@ -298,6 +297,16 @@ enum GGUFKernels {
         MiniVector.scale(x, 1 / cap, x, count)
         MiniVector.tanh(x, x, count)
         MiniVector.scale(x, cap, x, count)
+    }
+
+    /// その場で softmax（count 個）。sink があれば、分母にだけ exp(sink) を足す（注意のシンク。gpt-oss など）
+    static func softmax(_ x: Out, count: Int, sink: Float) {
+        guard count > 0 else { return }
+        let peak = max(MiniVector.maximum(x, count), sink)
+        MiniVector.shift(x, -peak, x, count)
+        MiniVector.exp(x, x, count)
+        let total = MiniVector.sum(x, count) + Foundation.exp(sink - peak)
+        MiniVector.scale(x, 1 / total, x, count)
     }
 
     /// その場で softmax（count 個）

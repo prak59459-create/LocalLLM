@@ -18,7 +18,7 @@ Swift Playgrounds（iPad）でそのまま開いて実行できます。
 - **アプリの更新**: このアプリの .swiftpm と GitHub を 1 ファイルずつ比べ、変わったファイルだけをダウンロードして書き換え、版を上げる（差分の確認・取り消し付き）
 - **コンテキスト長の拡張**: ダウンロードしたモデルの最大コンテキスト長を、端末の中で最大 128k まで広げる
 - **GGUF**: llama.cpp 形式（Ollama・LM Studio で使われている形式）のモデルを、端末の中で変換して GPU（Metal）で動かす。
-  Gemma 4・Qwen・Qwen3.5・Llama・Phi・Mistral・LFM2・MoE（Qwen3-MoE・Granite-MoE など）など 45 以上の構造に対応
+  Gemma 4・Qwen・Qwen3.5・Llama・Phi・Mistral・LFM2・MoE（Qwen3-MoE・gpt-oss・GLM-4.5・Mixtral など 23 種類。GPU で計算）など 65 以上の構造に対応
 - **画像・動画の生成**: Core ML 版の Stable Diffusion で、文章から画像や短い動画（MP4）を作る
 - **音声**: 音声入力、返答の読み上げ、声だけの会話、音声ファイルの文字起こし
 - 外部ライブラリなし（トークナイザ、チャットテンプレート、ダウンローダまで純 Swift で実装）
@@ -157,10 +157,13 @@ GPU が使えないときは CPU（Accelerate）で行います。
   granite・minicpm・smollm3・internlm2・xverse・baichuan（7B）・ernie4_5・exaone・exaone4・olmo・olmo2・seed_oss・
   plamo・openelm・arcee・maincoder・gpt2・starcoder・starcoder2・stablelm・gptneox・falcon・codeshell・orion・
   nemotron・jais2・command-r・cohere2・chatglm・glm4・**lfm2**（注意と短い畳み込みを組み合わせた Liquid AI の LFM2）・
-  **qwen35**（Gated DeltaNet と注意を組み合わせた Qwen3.5。CPU）・
-  **MoE（専門家の混合）**: qwen3moe・qwen2moe・olmoe・granitemoe（CPU）。YaRN で文脈を伸ばしたモデルにも対応しています。
+  **qwen35**（Gated DeltaNet と注意を組み合わせた Qwen3.5）・
+  **MoE（専門家の混合。専門家の選び方から計算まで GPU）**: qwen2moe・qwen3moe・qwen3vlmoe・qwen35moe・olmoe・granitemoe・
+  llama（Mixtral 形式）・deepseek（V1）・bailingmoe・bailingmoe2（Ling 2.0）・ernie4_5-moe・glm4moe（GLM-4.5）・dots1・
+  hunyuan-moe・hy_v3・minimax-m2・smallthinker・lfm2moe・exaone-moe・mellum・afmoe（Arcee Trinity）・gpt-oss・flint の 23 種類。
+  YaRN で文脈を伸ばしたモデルにも対応しています。
   どの構造も、小さなテスト用モデルで llama.cpp と同じ計算結果になることを確かめています
-  （Qwen3.5 0.8B と Granite 3.1 1B-A400M は、本物のモデルで llama.cpp と同じ続きを生成することも確かめています）。
+  （Qwen3.5 0.8B と Granite 3.1 1B-A400M は、本物のモデルで llama.cpp と同じ続きを生成することも、CPU と GPU の両方で確かめています）。
 - **メモリの置き方（上級）**: 設定 →「GGUF のメモリ（上級）」で選べます。
   - 自動: OS に任せる（これまでどおり）
   - 先に全部読む: 読み込みのときに重みを全部読んでおく（最初の返事が速い。RAM を多く使う）
@@ -179,7 +182,7 @@ GPU が使えないときは CPU（Accelerate）で行います。
   予想の数は当たり方を見て自動で増減します。今はまだ使わないほうが速いので、既定では切ってあります
   （設定 →「GGUF のメモリ（上級）」→「先読み（MTP）」で使えます）。
   当たる割合は文章によって違い、Q4_0 の E2B では 15〜30% くらいです（llama.cpp でも同じくらい）。チャットの統計に「先読み X%」と出ます。
-- **まだ対応していないもの**: 画像も扱うモデルの画像部分（mmproj）、何個かに分かれた GGUF（split）、上に無い MoE（DeepSeek・Mixtral など）、
+- **まだ対応していないもの**: 画像も扱うモデルの画像部分（mmproj）、何個かに分かれた GGUF（split）、上に無い MoE（MLA を使う DeepSeek V2・V3、Llama 4、Mamba と組み合わせたものなど）、
   Mamba・RWKV などの状態を持つ構造（LFM2・Qwen3.5 を除く）、Gemma 3n、上に無い構造。
 
 ### 画像生成

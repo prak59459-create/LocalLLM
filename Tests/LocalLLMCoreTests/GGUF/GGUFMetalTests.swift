@@ -317,6 +317,7 @@ final class GGUFMetalTests: XCTestCase {
         GGUFMetalModel.halfPrecisionCache = true
         // Gemma 4 E2B は大きいので、速さを測る専用の流れ（.github/workflows/bench.yml）だけで取ってくる
         let names = ["smollm2-135m-q4_k_m", "smollm2-135m-q8_0", "qwen2.5-0.5b-q4_k_m", "qwen2.5-1.5b-q4_k_m", "qwen3.5-0.8b-q4_k_m",
+                     "granite-3.1-1b-a400m-q4_k_m",
                      "gemma-4-e2b-q4_0"]
         var checked = 0
         defer { print("GGUF Metal real models checked: \(checked)") }

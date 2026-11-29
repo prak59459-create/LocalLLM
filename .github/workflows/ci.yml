@@ -91,6 +91,9 @@ jobs:
           # Gated DeltaNet（Qwen3.5）の Accelerate の経路を確かめる
           curl -sSfL --retry 3 -o "$RUNNER_TEMP/gguf/Qwen3.5-0.8B-Q4_K_M.gguf" \
             "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/main/Qwen3.5-0.8B-Q4_K_M.gguf"
+          # MoE（専門家の混合）を本物のモデルで、CPU と GPU の両方で確かめて、速さも測る
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/gguf/granite-3.1-1b-a400m-q4_k_m.gguf" \
+            "https://huggingface.co/lmstudio-community/granite-3.1-1b-a400m-instruct-GGUF/resolve/main/granite-3.1-1b-a400m-instruct-Q4_K_M.gguf"
           ls -la "$RUNNER_TEMP/gguf"
 
       - name: Test

@@ -590,6 +590,20 @@ SPECIAL_MOE = {
         experts=4, used=2, ff=16, shared=24, shared_gate=True, merged=True)),
 }
 
+# さらにあとから足した MoE の構造（前の構造の乱数の種とトークンを変えないよう、いちばん後ろに並べる）
+MORE_MOE_SPECS = {
+    # 前後の正規化・層ごとの直近を見る並び（RoPE はその層だけ）・共通の専門家・選ぶときのバイアス・sigmoid
+    "kolibri1": dict(qk_norm="head", post_norms=True, output=True, layers=5,
+                     meta={"attention.sliding_window": 4, "attention.sliding_window_pattern": [1, 1, 0, 1, 0],
+                           "expert_shared_count": 1, "expert_weights_norm": True, "expert_gating_func": 2},
+                     moe=dict(experts=4, used=2, ff=16, shared=24, probs_b=True)),
+    # 層ごとの直近を見る並び（RoPE はその層だけ）・SiLU の前の gate に上限（swiglu_clamp_exp）
+    "maple": dict(qk_norm="head", output=True, layers=5,
+                  meta={"attention.sliding_window": 4, "attention.sliding_window_pattern": [1, 1, 0, 1, 0],
+                        "swiglu_clamp_exp": 0.5},
+                  moe=dict(experts=4, used=2, ff=16)),
+}
+
 
 def reference_or_error(path, tokens):
     """llama.cpp で読めなければ、その理由（読み込みのログ）を返す"""
@@ -609,7 +623,7 @@ def reference_or_error(path, tokens):
 
 
 def main():
-    every = list(SPECS) + list(SPECIAL) + list(MOE_SPECS) + list(SPECIAL_MOE)
+    every = list(SPECS) + list(SPECIAL) + list(MOE_SPECS) + list(SPECIAL_MOE) + list(MORE_MOE_SPECS)
     names = sys.argv[1:] or every
     rng = np.random.default_rng(7)
     failed = []
@@ -621,7 +635,7 @@ def main():
         if name in SPECIAL or name in SPECIAL_MOE:
             {**SPECIAL, **SPECIAL_MOE}[name](path, seed=2000 + index)
         else:
-            build(name, {**SPECS, **MOE_SPECS}[name], path, seed=2000 + index)
+            build(name, {**SPECS, **MOE_SPECS, **MORE_MOE_SPECS}[name], path, seed=2000 + index)
         logits, error = reference_or_error(path, tokens)
         if logits is None:
             failed.append(name)

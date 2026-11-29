@@ -84,7 +84,7 @@ final class GGUFModelTests: XCTestCase {
     /// あとから足した専門家の混合（MoE）の構造
     static let moeFamilies = ["llama-moe", "qwen3vlmoe", "deepseek", "bailingmoe", "ernie4_5-moe", "glm4moe", "dots1", "hunyuan-moe",
                               "minimax-m2", "smallthinker", "smallthinker-swa", "lfm2moe", "qwen35moe", "bailingmoe2", "exaone-moe",
-                              "hy_v3", "mellum", "mellum-swa", "afmoe", "gpt-oss", "flint"]
+                              "hy_v3", "mellum", "mellum-swa", "afmoe", "gpt-oss", "flint", "kolibri1", "maple"]
     static var allFamilies: [String] { families + moreFamilies }
 
     // llama.cpp の正解は Float32 の KV キャッシュで計算してあるので、読み込みの入口が GPU 用を作るテスト（Mac）も、

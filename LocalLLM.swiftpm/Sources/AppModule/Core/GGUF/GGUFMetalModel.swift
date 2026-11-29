@@ -1801,6 +1801,7 @@ final class GGUFMetalModel: GGUFEvaluator {
         if experts.routerBias != nil { route.flags |= 1 }
         if experts.selectionBias != nil { route.flags |= 2 }
         if sizes.normalizeWeights { route.flags |= 4 }
+        if sizes.selectionBiasOnLogits && experts.selectionBias != nil { route.flags |= 8 }
         return route
     }
 
@@ -1814,6 +1815,7 @@ final class GGUFMetalModel: GGUFEvaluator {
         case .silu: break
         }
         if sizes.weightsBeforeFeedForward { flags |= 64 }
+        if sizes.clampsGate { flags |= 2048 }
         return flags
     }
 

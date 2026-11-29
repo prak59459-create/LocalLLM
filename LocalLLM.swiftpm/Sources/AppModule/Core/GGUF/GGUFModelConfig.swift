@@ -16,6 +16,7 @@ struct GGUFModelConfig: Codable, Equatable, Sendable {
         case qwen3vlmoe, deepseek, bailingmoe, ernie45moe = "ernie4_5-moe"
         case glm4moe, dots1, smallthinker, lfm2moe, qwen35moe, hunyuanMoE = "hunyuan-moe", minimaxM2 = "minimax-m2"
         case bailingmoe2, exaoneMoE = "exaone-moe", hyV3 = "hy_v3", mellum, afmoe, gptOSS = "gpt-oss", flint
+        case kolibri1, maple
         /// Gemma 4 の MTP（先読み）用の小さなモデル。本体の隠れ状態と KV キャッシュを使う
         case gemma4Assistant = "gemma4-assistant"
     }
@@ -128,6 +129,10 @@ struct GGUFModelConfig: Codable, Equatable, Sendable {
         var activation: Activation = .silu
         /// SiLU の上限（up は ±clampLimit に、silu(gate) は clampLimit までに抑える。0 なら抑えない）
         var clampLimit: Float = 0
+        /// 上限を SiLU の前の gate に掛ける: silu(min(gate, clampLimit)) × clamp(up, ±clampLimit)（Maple。llama.cpp の ggml_swiglu_clamp）
+        var clampsGate = false
+        /// 選ぶときのバイアスを、確率にする前の振り分けの値に足す（Kolibri-1。ふつうは確率に足す）
+        var selectionBiasOnLogits = false
         /// 重みを専門家の FFN の入力に掛ける（出力には掛けない。Llama 4）
         var weightsBeforeFeedForward = false
         /// 振り分けを、層の入力（注意の前の、正規化する前）から計算する（SmallThinker）
@@ -147,6 +152,7 @@ struct GGUFModelConfig: Codable, Equatable, Sendable {
         enum CodingKeys: String, CodingKey {
             case expertCount, expertsUsed, expertFeedForward, sharedFeedForward, sharedGated, normalizeWeights, weightScale
             case gating, groupCount, groupsUsed, activation, clampLimit, weightsBeforeFeedForward, routesFromLayerInput
+            case clampsGate, selectionBiasOnLogits
         }
 
         init(from decoder: Decoder) throws {
@@ -165,6 +171,8 @@ struct GGUFModelConfig: Codable, Equatable, Sendable {
             clampLimit = try c.decodeIfPresent(Float.self, forKey: .clampLimit) ?? 0
             weightsBeforeFeedForward = try c.decodeIfPresent(Bool.self, forKey: .weightsBeforeFeedForward) ?? false
             routesFromLayerInput = try c.decodeIfPresent(Bool.self, forKey: .routesFromLayerInput) ?? false
+            clampsGate = try c.decodeIfPresent(Bool.self, forKey: .clampsGate) ?? false
+            selectionBiasOnLogits = try c.decodeIfPresent(Bool.self, forKey: .selectionBiasOnLogits) ?? false
         }
     }
 

@@ -37,7 +37,7 @@ extension GGUFModelConfig {
             rules.norm = .layer
         case .qwen, .qwen2, .qwen2vl, .qwen3, .qwen3vl, .phi3, .exaone, .seedOSS, .openelm, .lfm2, .qwen35, .qwen2moe, .qwen3moe, .olmoe,
              .qwen3vlmoe, .glm4moe, .dots1, .smallthinker, .lfm2moe, .qwen35moe, .hunyuanMoE, .minimaxM2, .bailingmoe2, .exaoneMoE,
-             .hyV3, .mellum, .afmoe, .gptOSS, .flint:
+             .hyV3, .mellum, .afmoe, .gptOSS, .flint, .kolibri1, .maple:
             break
         case .plamo:
             rules.parallel = true
@@ -206,9 +206,11 @@ extension GGUFModelConfig {
         if family == .exaoneMoE { slidingBase = base }
         // Flint は直近だけを見る層の底を読まず、llama.cpp の既定（10000）のまま
         if family == .flint { slidingBase = 10000 }
+        // Kolibri-1 は直近だけを見る層の底を読まず、全体と同じ底
+        if family == .kolibri1 { slidingBase = base }
         let (scale, yarn) = ropeScaling(file)
         // llama.cpp: 直近だけを見る層は、系列によって全体と同じ倍率か、伸ばさない（1）
-        let scalesSliding: Set<Family> = [.gemma2, .cohere2, .exaone4, .exaoneMoE, .gptOSS]
+        let scalesSliding: Set<Family> = [.gemma2, .cohere2, .exaone4, .exaoneMoE, .gptOSS, .kolibri1, .maple]
         return (dimensions, slidingDimensions, base, slidingBase, scale, yarn, scalesSliding.contains(family) ? scale : 1)
     }
 
@@ -277,7 +279,8 @@ extension GGUFModelConfig {
         let gated = shared > 0 && (0..<layers).contains { file.has("blk.\($0).ffn_gate_inp_shexp.weight") }
         let ff: Int = merged ? up.dimensions[1] / 2 : up.dimensions[1]
         let normalize = normalizesExpertWeights(family, file: file)
-        let scale = Float(file.archDouble("expert_weights_scale") ?? 0)
+        // llama.cpp が倍率を 1 に決めている系列は、メタデータに書いてあっても使わない
+        let scale = unitScaleFamilies.contains(family) ? 0 : Float(file.archDouble("expert_weights_scale") ?? 0)
         var moe = MoE(expertCount: count, expertsUsed: used, expertFeedForward: ff, sharedFeedForward: shared, sharedGated: gated,
                       normalizeWeights: normalize, weightScale: scale)
         moe.gating = expertGating(family, file: file)
@@ -287,12 +290,34 @@ extension GGUFModelConfig {
             moe.activation = .relu
             moe.routesFromLayerInput = true
         }
+        // Kolibri-1: 選ぶときは振り分けの値 + バイアスの上位、重みはバイアスを足さない値の sigmoid
+        if family == .kolibri1 { moe.selectionBiasOnLogits = true }
+        if family == .maple {
+            // Maple: silu(min(gate, l)) × clamp(up, ±l)（l は swiglu_clamp_exp。層ごとの値が同じときだけ）
+            moe.clampLimit = try swigluClamp(file, layers: layers)
+            moe.clampsGate = moe.clampLimit > 0
+        }
         if let groups = file.archInt("expert_group_count"), groups > 1 {
             guard count % groups == 0 else { throw GGUFError.unsupportedArchitecture("\(file.architecture) (expert groups)") }
             moe.groupCount = groups
             moe.groupsUsed = min(groups, max(1, file.archInt("expert_group_used_count") ?? groups))
         }
         return moe
+    }
+
+    /// swiglu_clamp_exp（1 つの値か、層ごとの並び）。層ごとに違う値には対応していない
+    private static func swigluClamp(_ file: GGUFFile, layers: Int) throws -> Float {
+        let key = "\(file.architecture).swiglu_clamp_exp"
+        if let values = file.metadata[key]?.floatArray {
+            let used = values.prefix(layers).filter { $0 > 1e-6 }
+            guard let first = used.first else { return 0 }
+            guard used.count == min(values.count, layers), used.allSatisfy({ $0 == first }) else {
+                throw GGUFError.unsupportedArchitecture("\(file.architecture) (swiglu_clamp_exp per layer)")
+            }
+            return first
+        }
+        let value = file.double(key) ?? 0
+        return value > 1e-6 ? Float(value) : 0
     }
 
     /// 専門家の gate・up の重み（どれか 1 つ。gate と up がまとまっているものも）
@@ -312,7 +337,7 @@ extension GGUFModelConfig {
         switch family {
         case .qwen2moe, .olmoe, .deepseek, .gptOSS:
             return false
-        case .bailingmoe, .glm4moe, .dots1, .bailingmoe2, .exaoneMoE, .hyV3, .afmoe, .flint:
+        case .bailingmoe, .glm4moe, .dots1, .bailingmoe2, .exaoneMoE, .hyV3, .afmoe, .flint, .kolibri1:
             return file.bool("\(file.architecture).expert_weights_norm") ?? false
         case .mellum:
             return file.bool("mellum.expert_weights_norm") ?? true
@@ -324,8 +349,8 @@ extension GGUFModelConfig {
     /// 振り分けの値から確率を出す方法（llama.cpp の expert_gating_func。決まっている系列はその値）
     private static func expertGating(_ family: Family, file: GGUFFile) -> MoE.Gating {
         switch family {
-        case .glm4moe, .hyV3, .afmoe:
-            // GLM-4.5・HY V3・AFMoE は書いていなければ sigmoid
+        case .glm4moe, .hyV3, .afmoe, .kolibri1:
+            // GLM-4.5・HY V3・AFMoE・Kolibri-1 は書いていなければ sigmoid
             return gatingKey(file, otherwise: .sigmoid)
         case .dots1, .smallthinker, .lfm2moe, .minimaxM2, .bailingmoe2, .exaoneMoE, .mellum, .flint:
             return gatingKey(file, otherwise: .softmax)
@@ -350,12 +375,15 @@ extension GGUFModelConfig {
     /// 専門家の混合に対応している系列
     static let moeFamilies: Set<Family> = [.qwen2moe, .qwen3moe, .olmoe, .granitemoe, .llama, .qwen3vlmoe, .deepseek, .ernie45moe,
                                            .bailingmoe, .glm4moe, .dots1, .smallthinker, .lfm2moe, .qwen35moe, .hunyuanMoE, .minimaxM2,
-                                           .bailingmoe2, .exaoneMoE, .hyV3, .mellum, .afmoe, .gptOSS, .flint]
+                                           .bailingmoe2, .exaoneMoE, .hyV3, .mellum, .afmoe, .gptOSS, .flint, .kolibri1, .maple]
+
+    /// 専門家の重みの倍率を llama.cpp が 1 に決めている系列（expert_weights_scale を読まない）
+    private static let unitScaleFamilies: Set<Family> = [.kolibri1, .maple]
 
     /// 共通の専門家（ffn_*_shexp）を足す系列
     private static let sharedExpertFamilies: Set<Family> = [.qwen2moe, .granitemoe, .deepseek, .ernie45moe, .bailingmoe, .glm4moe,
                                                             .dots1, .qwen35moe, .hunyuanMoE, .bailingmoe2, .exaoneMoE, .hyV3,
-                                                            .afmoe, .flint]
+                                                            .afmoe, .flint, .kolibri1]
 
     /// 注意のシンクを使う系列
     private static let sinkFamilies: Set<Family> = [.gptOSS, .flint]
@@ -455,7 +483,7 @@ extension GGUFModelConfig {
             period = 4
         case .gptOSS:
             period = 2
-        case .flint:
+        case .flint, .kolibri1, .maple:
             // 層ごとの並び（メタデータにある）
             period = 0
         case .smallthinker:
@@ -495,8 +523,8 @@ extension GGUFModelConfig {
         case .smallthinker:
             // 直近だけを見る層があるモデルは、4 層ごとに最初の 1 層が回転しない
             return !hasSliding || layer % 4 != 0
-        case .cohere2, .exaoneMoE:
-            // 直近だけを見る層だけ回転する
+        case .cohere2, .exaoneMoE, .kolibri1, .maple:
+            // 直近だけを見る層だけ回転する（Kolibri-1・Maple は rope_pattern = 直近を見る層の並び）
             return sliding
         case .exaone4:
             return sliding || !hasSliding

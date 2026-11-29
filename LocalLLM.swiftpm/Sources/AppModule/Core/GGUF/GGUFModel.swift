@@ -628,7 +628,8 @@ final class GGUFModel: GGUFEvaluator {
         linear(gate, bias: nil, input: rows, count: m, output: gateRows)
         if let bias = moe.upBias { MiniMath.addBias(bias + expert * ff, to: upRows, rows: m, columns: ff) }
         if let bias = moe.gateBias { MiniMath.addBias(bias + expert * ff, to: gateRows, rows: m, columns: ff) }
-        expertActivation(sizes.activation, clampLimit: sizes.clampLimit, gate: gateRows, up: upRows, count: m * ff)
+        expertActivation(sizes.activation, clampLimit: sizes.clampLimit, clampsGate: sizes.clampsGate, gate: gateRows, up: upRows,
+                         count: m * ff)
         let result = expertOut.reserve(m * d)
         linear(down, bias: moe.downBias.map { $0 + expert * d }, input: gateRows, count: m, output: result)
         for (slot, member) in members.enumerated() {
@@ -661,14 +662,15 @@ final class GGUFModel: GGUFEvaluator {
     }
 
     /// gate = act(gate) × up。SiLU（抑えない）と GELU は、まとめて計算する速いほうを使う
-    private func expertActivation(_ activation: GGUFModelConfig.MoE.Activation, clampLimit: Float, gate: Out, up: In, count: Int) {
+    private func expertActivation(_ activation: GGUFModelConfig.MoE.Activation, clampLimit: Float, clampsGate: Bool = false,
+                                  gate: Out, up: In, count: Int) {
         switch activation {
         case .silu where clampLimit == 0:
             GGUFKernels.gatedActivation(.silu, gate: gate, up: up, count: count, scratch: scratch.reserve(count))
         case .gelu:
             GGUFKernels.gatedActivation(.gelu, gate: gate, up: up, count: count, scratch: scratch.reserve(count))
         default:
-            GGUFExperts.activate(activation, clampLimit: clampLimit, gate: gate, up: up, count: count)
+            GGUFExperts.activate(activation, clampLimit: clampLimit, clampsGate: clampsGate, gate: gate, up: up, count: count)
         }
     }
 

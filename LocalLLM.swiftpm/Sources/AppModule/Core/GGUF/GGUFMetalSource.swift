@@ -1712,6 +1712,8 @@ enum GGUFMetalSource {
         for (uint e = tid; e < count; e += threads) {
             float v = row[e] + (((a.flags & 1u) != 0u) ? routerBias[e] : 0.0f);
             probs[e] = v;
+            // 8: 選ぶときのバイアスを、確率にする前の値に足す（Kolibri-1）
+            if ((a.flags & 8u) != 0u) { choice[e] = v + selectionBias[e]; }
             peak = max(peak, v);
         }
         if (gating == 0u) {
@@ -1732,8 +1734,10 @@ enum GGUFMetalSource {
                 probs[e] = sqrt(v > 20.0f ? v : log(1.0f + exp(v)));
             }
         }
-        for (uint e = tid; e < count; e += threads) {
-            choice[e] = probs[e] + (((a.flags & 2u) != 0u) ? selectionBias[e] : 0.0f);
+        if ((a.flags & 8u) == 0u) {
+            for (uint e = tid; e < count; e += threads) {
+                choice[e] = probs[e] + (((a.flags & 2u) != 0u) ? selectionBias[e] : 0.0f);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         // 組: 組ごとの上位 2 つの合計で、使う組を選ぶ（ほかの組の専門家は選ばない）
@@ -1921,7 +1925,8 @@ enum GGUFMetalSource {
     template <uint FMT>
     inline float row_scale(ExpertMatrix m, uint row) { return FMT == 8u ? m.scales[row] : 1.0f; }
 
-    // 専門家の FFN の活性化 act(g) × u（flags: 8 GELU・16 ReLU・32 gpt-oss、ほかは SiLU。limit > 0 なら SiLU を抑える）
+    // 専門家の FFN の活性化 act(g) × u（flags: 8 GELU・16 ReLU・32 gpt-oss、ほかは SiLU。limit > 0 なら SiLU を抑える。
+    // 2048 なら、上限を SiLU の前の g に掛ける: silu(min(g, limit)) × clamp(u, ±limit)。Maple）
     inline float expert_activation(float g, float u, uint flags, float limit) {
         if ((flags & 8u) != 0u) { return gelu(g) * u; }
         if ((flags & 16u) != 0u) { return max(g, 0.0f) * u; }
@@ -1930,6 +1935,7 @@ enum GGUFMetalSource {
             float y = clamp(u, -7.0f, 7.0f);
             return x / (1.0f + exp(-1.702f * x)) * (y + 1.0f);
         }
+        if (limit > 0.0f && (flags & 2048u) != 0u) { return silu(min(g, limit)) * clamp(u, -limit, limit); }
         if (limit > 0.0f) { return min(silu(g), limit) * clamp(u, -limit, limit); }
         return silu(g) * u;
     }

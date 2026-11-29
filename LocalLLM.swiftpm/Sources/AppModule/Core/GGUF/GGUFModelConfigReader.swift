@@ -32,6 +32,11 @@ extension GGUFModelConfig {
             rules.splitPairs = false
             rules.norm = .layer
             rules.parallel = true
+        case .cohere2moe:
+            // 注意と FFN を同じ正規化の出力から並べて計算する。正規化は RMS の値があれば RMSNorm、無ければ LayerNorm
+            rules.splitPairs = false
+            rules.norm = file.archDouble("attention.layer_norm_rms_epsilon") != nil ? .rms : .layer
+            rules.parallel = true
         case .olmo:
             rules.splitPairs = false
             rules.norm = .layer
@@ -213,7 +218,7 @@ extension GGUFModelConfig {
         if family == .kolibri1 { slidingBase = base }
         let (scale, yarn) = ropeScaling(file)
         // llama.cpp: 直近だけを見る層は、系列によって全体と同じ倍率か、伸ばさない（1）
-        let scalesSliding: Set<Family> = [.gemma2, .cohere2, .exaone4, .exaoneMoE, .gptOSS, .kolibri1, .maple]
+        let scalesSliding: Set<Family> = [.gemma2, .cohere2, .exaone4, .exaoneMoE, .gptOSS, .kolibri1, .maple, .cohere2moe]
         return (dimensions, slidingDimensions, base, slidingBase, scale, yarn, scalesSliding.contains(family) ? scale : 1)
     }
 
@@ -297,6 +302,8 @@ extension GGUFModelConfig {
         }
         // Kolibri-1: 選ぶときは振り分けの値 + バイアスの上位、重みはバイアスを足さない値の sigmoid
         if family == .kolibri1 { moe.selectionBiasOnLogits = true }
+        // Cohere2 MoE: 共通の専門家がある層は (専門家 + 共通の専門家) × 0.5
+        if family == .cohere2moe { moe.sharedMixScale = 0.5 }
         if family == .maple {
             // Maple: silu(min(gate, l)) × clamp(up, ±l)（l は swiglu_clamp_exp。層ごとの値が同じときだけ）
             moe.clampLimit = try swigluClamp(file, layers: layers)
@@ -342,7 +349,7 @@ extension GGUFModelConfig {
         switch family {
         case .qwen2moe, .olmoe, .deepseek, .gptOSS:
             return false
-        case .bailingmoe, .glm4moe, .dots1, .bailingmoe2, .exaoneMoE, .hyV3, .afmoe, .flint, .kolibri1:
+        case .bailingmoe, .glm4moe, .dots1, .bailingmoe2, .exaoneMoE, .hyV3, .afmoe, .flint, .kolibri1, .cohere2moe:
             return file.bool("\(file.architecture).expert_weights_norm") ?? false
         case .mellum:
             return file.bool("mellum.expert_weights_norm") ?? true
@@ -354,8 +361,8 @@ extension GGUFModelConfig {
     /// 振り分けの値から確率を出す方法（llama.cpp の expert_gating_func。決まっている系列はその値）
     private static func expertGating(_ family: Family, file: GGUFFile) -> MoE.Gating {
         switch family {
-        case .glm4moe, .hyV3, .afmoe, .kolibri1:
-            // GLM-4.5・HY V3・AFMoE・Kolibri-1 は書いていなければ sigmoid
+        case .glm4moe, .hyV3, .afmoe, .kolibri1, .cohere2moe:
+            // GLM-4.5・HY V3・AFMoE・Kolibri-1・Cohere2 MoE は書いていなければ sigmoid
             return gatingKey(file, otherwise: .sigmoid)
         case .dots1, .smallthinker, .lfm2moe, .minimaxM2, .bailingmoe2, .exaoneMoE, .mellum, .flint:
             return gatingKey(file, otherwise: .softmax)
@@ -381,7 +388,7 @@ extension GGUFModelConfig {
     static let moeFamilies: Set<Family> = [.qwen2moe, .qwen3moe, .olmoe, .granitemoe, .llama, .qwen3vlmoe, .deepseek, .ernie45moe,
                                            .bailingmoe, .glm4moe, .dots1, .smallthinker, .lfm2moe, .qwen35moe, .hunyuanMoE, .minimaxM2,
                                            .bailingmoe2, .exaoneMoE, .hyV3, .mellum, .afmoe, .gptOSS, .flint, .kolibri1, .maple,
-                                           .phimoe, .graniteSWA]
+                                           .phimoe, .graniteSWA, .cohere2moe]
 
     /// 専門家の重みの倍率を llama.cpp が 1 に決めている系列（expert_weights_scale を読まない）
     private static let unitScaleFamilies: Set<Family> = [.kolibri1, .maple]
@@ -389,7 +396,7 @@ extension GGUFModelConfig {
     /// 共通の専門家（ffn_*_shexp）を足す系列
     private static let sharedExpertFamilies: Set<Family> = [.qwen2moe, .granitemoe, .deepseek, .ernie45moe, .bailingmoe, .glm4moe,
                                                             .dots1, .qwen35moe, .hunyuanMoE, .bailingmoe2, .exaoneMoE, .hyV3,
-                                                            .afmoe, .flint, .kolibri1, .graniteSWA]
+                                                            .afmoe, .flint, .kolibri1, .graniteSWA, .cohere2moe]
 
     /// 共通の専門家の gate と up が 1 つにまとまっているか（ffn_gate_shexp が無い）
     static func hasFusedSharedExpert(_ file: GGUFFile, layers: Int) -> Bool {
@@ -484,6 +491,10 @@ extension GGUFModelConfig {
         case .gemma3: period = 6
         case .gemma4, .gemma4Assistant: period = 5
         case .cohere2, .olmo2: period = 4
+        case .cohere2moe:
+            // 4 層ごとに最初の 1 層が全体を見る（メタデータに並びがあればそれ）
+            guard window > 0 else { return (0, []) }
+            return (window, slidingPattern(file: file, layers: layers, defaultPeriod: 4, denseFirst: true))
         case .lfm2, .lfm2moe:
             // 注意の層はすべて直近だけを見る
             guard window > 0 else { return (0, []) }
@@ -538,6 +549,9 @@ extension GGUFModelConfig {
         case .smallthinker:
             // 直近だけを見る層があるモデルは、4 層ごとに最初の 1 層が回転しない
             return !hasSliding || layer % 4 != 0
+        case .cohere2moe:
+            // 直近だけを見る層と、先頭のふつうの FFN の層が回転する
+            return sliding || layer < (file.archInt("leading_dense_block_count") ?? 0)
         case .cohere2, .exaoneMoE, .kolibri1, .maple:
             // 直近だけを見る層だけ回転する（Kolibri-1・Maple は rope_pattern = 直近を見る層の並び）
             return sliding
@@ -593,7 +607,7 @@ extension GGUFModelConfig {
             finalSoftcap = Float(file.archDouble("final_logit_softcapping") ?? 30)
         case .gemma3, .gemma4:
             finalSoftcap = Float(file.archDouble("final_logit_softcapping") ?? 0)
-        case .commandR, .cohere2:
+        case .commandR, .cohere2, .cohere2moe:
             let scale = Float(file.archDouble("logit_scale") ?? 0)
             logitScale = scale == 0 ? 1 : scale
         case .granite, .granitemoe, .graniteSWA:

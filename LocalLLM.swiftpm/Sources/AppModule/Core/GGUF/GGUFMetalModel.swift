@@ -1782,6 +1782,11 @@ final class GGUFMetalModel: GGUFEvaluator {
         combine.columns = UInt32(d)
         if sizes.weightsBeforeFeedForward { combine.flags |= 64 }
         if shared { combine.flags |= 1024 }
+        if shared && sizes.sharedMixScale != 1 {
+            // Cohere2 MoE: (専門家 + 共通の専門家) × 0.5
+            combine.flags |= 2048
+            combine.scale = sizes.sharedMixScale
+        }
         run(.moeCombine, encoder, [(work.outputs, 0), (work.weights, 0), (feedForwardOut, 0)], combine, width: d, height: n)
     }
 

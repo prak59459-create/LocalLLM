@@ -2119,7 +2119,10 @@ enum GGUFMetalSource {
             sum += w * y[entry * a.columns + gid.x];
         }
         uint index = gid.y * a.columns + gid.x;
-        out[index] = (((a.flags & 1024u) != 0u) ? out[index] : 0.0f) + sum;
+        float total = (((a.flags & 1024u) != 0u) ? out[index] : 0.0f) + sum;
+        // 2048: 合計に scale を掛ける（Cohere2 MoE の (専門家 + 共通の専門家) × 0.5）
+        if ((a.flags & 2048u) != 0u) { total *= a.scale; }
+        out[index] = total;
     }
 
     // 共通の専門家の出力 out[t] に sigmoid(gate · x_t) を掛ける（Qwen2-MoE。threadgroup 1 つで 1 トークン）。

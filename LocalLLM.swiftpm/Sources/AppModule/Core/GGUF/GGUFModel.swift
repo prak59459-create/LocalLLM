@@ -662,6 +662,8 @@ final class GGUFModel: GGUFEvaluator {
             }
             MiniVector.scaleAdd(result + token * d, scale, out + token * d, out + token * d, d)
         }
+        // Cohere2 MoE: (専門家 + 共通の専門家) × 0.5
+        if sizes.sharedMixScale != 1 { MiniVector.scale(out, sizes.sharedMixScale, out, n * d) }
     }
 
     /// gate = act(gate) × up。SiLU（抑えない）と GELU は、まとめて計算する速いほうを使う

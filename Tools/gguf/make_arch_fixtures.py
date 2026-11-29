@@ -630,6 +630,13 @@ MORE_MOE_SPECS = {
                               "attention.sliding_window": 4, "attention.sliding_window_pattern": [1, 1, 0, 1, 0],
                               "attention.rope_pattern": [1, 1, 0, 1, 1]},
                         moe=dict(experts=4, used=2, dense_sized=True, shared=24, shared_fused=True)),
+    # Cohere2 MoE: 注意と FFN を同じ LayerNorm の出力から・4 層ごとに最初の 1 層が全体を見る・先頭のふつうの層・
+    # (専門家 + 共通の専門家) × 0.5・logits × logit_scale
+    "cohere2moe": dict(norm="layer", ffn_norm=False, output=True, layers=5,
+                       meta={"logit_scale": 0.5, "attention.sliding_window": 4, "leading_dense_block_count": 1,
+                             "expert_shared_count": 1, "expert_weights_norm": True, "expert_gating_func": 2,
+                             "expert_weights_scale": 1.5},
+                       moe=dict(experts=4, used=2, ff=16, shared=24, dense_lead=1)),
 }
 
 

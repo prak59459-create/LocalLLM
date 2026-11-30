@@ -25,11 +25,17 @@ PREFIX = '__designTimeString("k", fallback: '
 
 
 def literal_end(text, start):
-    """text[start] が " の、1 行の文字列リテラルの終わり（閉じる " の次）。複数行・raw のリテラルなら None"""
+    """text[start] が " の、1 行の文字列リテラルの終わり（閉じる " の次）。複数行・raw のリテラルなら None。
+    中に \\( … ) の埋め込みがあれば、その中のリテラル・かっこも飛ばす"""
     if text[start] != '"' or text.startswith('"""', start):
         return None
     i = start + 1
     while i < len(text):
+        if text.startswith("\\(", i):
+            i = skip_interpolation(text, i + 2)
+            if i is None:
+                return None
+            continue
         if text[i] == "\\":
             i += 2
             continue
@@ -37,6 +43,70 @@ def literal_end(text, start):
             return i + 1
         i += 1
     return None
+
+
+def skip_interpolation(text, i):
+    """\\( の次から、対応する ) の次まで（中の文字列リテラルとかっこを数える）"""
+    depth = 1
+    while i < len(text):
+        ch = text[i]
+        if ch == '"':
+            end = literal_end(text, i)
+            if end is None:
+                return None
+            i = end
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return None
+
+
+def literal_starts(text):
+    """行の中で、文字列リテラルが始まる位置（埋め込みの中のリテラルも含む）。
+    -dump-ast は、埋め込みのある文字列の地の部分（\\( の前後の切れ端）も string_literal_expr として出すので、
+    それを置き換えないよう、本当にリテラルが始まる位置だけを置き換える"""
+    starts = set()
+
+    def scan(i, stop_at_paren):
+        depth = 0
+        while i < len(text):
+            if text.startswith("//", i):
+                return len(text)
+            ch = text[i]
+            if ch == '"':
+                if text.startswith('"""', i):
+                    return len(text)
+                starts.add(i)
+                i += 1
+                while i < len(text):
+                    if text.startswith("\\(", i):
+                        i = scan(i + 2, True)
+                        continue
+                    if text[i] == "\\":
+                        i += 2
+                        continue
+                    if text[i] == '"':
+                        i += 1
+                        break
+                    i += 1
+                continue
+            if stop_at_paren:
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    if depth == 0:
+                        return i + 1
+                    depth -= 1
+            i += 1
+        return i
+
+    scan(0, False)
+    return starts
 
 
 def main():
@@ -81,9 +151,13 @@ def main():
             for line, columns in sites[normal].items():
                 raw = lines[line - 1].encode("utf-8")
                 moves = []
+                valid = literal_starts(raw.decode("utf-8"))
                 for column in sorted(columns, reverse=True):
                     decoded = raw.decode("utf-8")
                     start = len(raw[:column - 1].decode("utf-8"))
+                    # 置き換えるのは、右から順に（左の位置は変わらない）。本当にリテラルが始まる位置だけ
+                    if start not in valid:
+                        continue
                     end = literal_end(decoded, start)
                     if end is None:
                         continue

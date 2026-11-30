@@ -12,16 +12,22 @@ enum GGUFExperts {
     }
 
     /// 1 トークンの振り分けの値（logits。専門家の数だけ）から、used 個の専門家を選ぶ。
-    /// routerBias は振り分けの値に足すもの、selectionBias は選ぶときだけ確率に足すもの（重みには使わない。DeepSeek V3 など）
+    /// routerBias は振り分けの値に足すもの、selectionBias は選ぶときだけ確率に足すもの（重みには使わない。DeepSeek V3 など。
+    /// sizes.selectionBiasOnLogits なら、確率にする前の振り分けの値に足す: Kolibri-1）
     static func choose(_ logits: UnsafePointer<Float>, sizes: MoE, used: Int, routerBias: UnsafePointer<Float>?,
                        selectionBias: UnsafePointer<Float>?) -> [Choice] {
         let count = sizes.expertCount
         var probabilities = [Float](repeating: 0, count: count)
         for expert in 0..<count { probabilities[expert] = logits[expert] + (routerBias?[expert] ?? 0) }
+        let raw = probabilities
         gate(&probabilities, sizes.gating)
         var selection = probabilities
         if let selectionBias {
-            for expert in 0..<count { selection[expert] += selectionBias[expert] }
+            if sizes.selectionBiasOnLogits {
+                for expert in 0..<count { selection[expert] = raw[expert] + selectionBias[expert] }
+            } else {
+                for expert in 0..<count { selection[expert] += selectionBias[expert] }
+            }
         }
         if sizes.groupCount > 1 { keepBestGroups(&selection, groups: sizes.groupCount, used: sizes.groupsUsed) }
         var chosen = top(selection, count: min(max(1, used), count)).map { Choice(expert: $0, weight: probabilities[$0]) }
@@ -105,10 +111,15 @@ enum GGUFExperts {
         }
     }
 
-    /// gate = act(gate) × up（count 個。その場で）
-    static func activate(_ activation: MoE.Activation, clampLimit: Float, gate: UnsafeMutablePointer<Float>,
-                         up: UnsafePointer<Float>, count: Int) {
+    /// gate = act(gate) × up（count 個。その場で）。clampsGate なら、上限を SiLU の前の gate に掛ける（Maple）
+    static func activate(_ activation: MoE.Activation, clampLimit: Float, clampsGate: Bool = false,
+                         gate: UnsafeMutablePointer<Float>, up: UnsafePointer<Float>, count: Int) {
         switch activation {
+        case .silu where clampsGate && clampLimit > 0:
+            for index in 0..<count {
+                let g = min(gate[index], clampLimit)
+                gate[index] = g / (1 + Foundation.exp(-g)) * min(max(up[index], -clampLimit), clampLimit)
+            }
         case .silu:
             let limit = clampLimit > 0 ? clampLimit : Float.infinity
             for index in 0..<count {

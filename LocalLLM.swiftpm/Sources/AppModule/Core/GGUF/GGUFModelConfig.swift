@@ -16,6 +16,7 @@ struct GGUFModelConfig: Codable, Equatable, Sendable {
         case qwen3vlmoe, deepseek, bailingmoe, ernie45moe = "ernie4_5-moe"
         case glm4moe, dots1, smallthinker, lfm2moe, qwen35moe, hunyuanMoE = "hunyuan-moe", minimaxM2 = "minimax-m2"
         case bailingmoe2, exaoneMoE = "exaone-moe", hyV3 = "hy_v3", mellum, afmoe, gptOSS = "gpt-oss", flint
+        case kolibri1, maple, phimoe, graniteSWA = "granite_swa", cohere2moe, dbrx, llama4
         /// Gemma 4 の MTP（先読み）用の小さなモデル。本体の隠れ状態と KV キャッシュを使う
         case gemma4Assistant = "gemma4-assistant"
     }
@@ -128,6 +129,12 @@ struct GGUFModelConfig: Codable, Equatable, Sendable {
         var activation: Activation = .silu
         /// SiLU の上限（up は ±clampLimit に、silu(gate) は clampLimit までに抑える。0 なら抑えない）
         var clampLimit: Float = 0
+        /// 上限を SiLU の前の gate に掛ける: silu(min(gate, clampLimit)) × clamp(up, ±clampLimit)（Maple。llama.cpp の ggml_swiglu_clamp）
+        var clampsGate = false
+        /// 選ぶときのバイアスを、確率にする前の振り分けの値に足す（Kolibri-1。ふつうは確率に足す）
+        var selectionBiasOnLogits = false
+        /// 共通の専門家がある層で、専門家と共通の専門家の出力の合計に掛ける倍率（Cohere2 MoE は 0.5）
+        var sharedMixScale: Float = 1
         /// 重みを専門家の FFN の入力に掛ける（出力には掛けない。Llama 4）
         var weightsBeforeFeedForward = false
         /// 振り分けを、層の入力（注意の前の、正規化する前）から計算する（SmallThinker）
@@ -147,6 +154,7 @@ struct GGUFModelConfig: Codable, Equatable, Sendable {
         enum CodingKeys: String, CodingKey {
             case expertCount, expertsUsed, expertFeedForward, sharedFeedForward, sharedGated, normalizeWeights, weightScale
             case gating, groupCount, groupsUsed, activation, clampLimit, weightsBeforeFeedForward, routesFromLayerInput
+            case clampsGate, selectionBiasOnLogits, sharedMixScale
         }
 
         init(from decoder: Decoder) throws {
@@ -165,6 +173,9 @@ struct GGUFModelConfig: Codable, Equatable, Sendable {
             clampLimit = try c.decodeIfPresent(Float.self, forKey: .clampLimit) ?? 0
             weightsBeforeFeedForward = try c.decodeIfPresent(Bool.self, forKey: .weightsBeforeFeedForward) ?? false
             routesFromLayerInput = try c.decodeIfPresent(Bool.self, forKey: .routesFromLayerInput) ?? false
+            clampsGate = try c.decodeIfPresent(Bool.self, forKey: .clampsGate) ?? false
+            selectionBiasOnLogits = try c.decodeIfPresent(Bool.self, forKey: .selectionBiasOnLogits) ?? false
+            sharedMixScale = try c.decodeIfPresent(Float.self, forKey: .sharedMixScale) ?? 1
         }
     }
 
@@ -301,6 +312,18 @@ struct GGUFModelConfig: Codable, Equatable, Sendable {
     /// 注意のシンク（ヘッドごとの値を softmax の分母にだけ足す。gpt-oss など）
     var hasAttentionSinks = false
 
+    // MARK: 版 6 で足したもの（無ければ既定の値）
+
+    /// RoPE の cos / sin に掛ける倍率（rope.scaling.attn_factor。YaRN でないとき。Phi-3.5・Phi-4 mini の LongRoPE は 1.19）
+    var ropeAttentionFactor: Float = 1
+    /// RoPE を学習したときの文脈の長さ（rope.scaling.original_context_length。0 なら contextLength）。
+    /// LongRoPE は、使う文脈がこれより長ければ rope_factors_long、そうでなければ rope_factors_short を使う
+    var ropeOriginalContext = 0
+    /// q・k・v の射影の値を ±qkvClamp に抑える（attention.clamp_kqv。DBRX・OLMo。0 なら抑えない）
+    var qkvClamp: Float = 0
+    /// RoPE を使う層の q・k を、重みのない RMSNorm でヘッドごとに正規化する（RoPE のあと。Llama 4 の L2Norm）
+    var unitQKNorm = false
+
     var kvSize: Int { kvHeadCount * headSize }
     var querySize: Int { headCount * headSize }
 
@@ -309,6 +332,8 @@ struct GGUFModelConfig: Codable, Equatable, Sendable {
 
     /// FFN の前の正規化の重みの名前（Seed-OSS・Qwen3.5・GLM-4.5 は post_attention_norm という名前で持つ）
     var feedForwardNormName: String {
+        // DBRX は attn_output_norm という名前で持つ
+        if family == .dbrx { return "attn_output_norm" }
         let families: Set<Family> = [.seedOSS, .qwen35, .qwen35moe, .glm4moe, .gptOSS]
         return families.contains(family) ? "post_attention_norm" : "ffn_norm"
     }
@@ -389,6 +414,7 @@ struct GGUFModelConfig: Codable, Equatable, Sendable {
         case learnedPositions, residualScale, logitScale, perLayerInputSize, slidingRopeDimensions
         case ropeFactorsOnSlidingLayers, slidingRopeScale, qkNormAfterRope, convolutionLength, yarn
         case deltaNet, attentionOutputGate, moe, drafterOutputSize, attentionGate, hasAttentionSinks
+        case ropeAttentionFactor, ropeOriginalContext, qkvClamp, unitQKNorm
     }
 
     init(from decoder: Decoder) throws {
@@ -446,5 +472,9 @@ struct GGUFModelConfig: Codable, Equatable, Sendable {
         drafterOutputSize = try c.decodeIfPresent(Int.self, forKey: .drafterOutputSize) ?? 0
         attentionGate = try c.decodeIfPresent(AttentionGate.self, forKey: .attentionGate)
         hasAttentionSinks = try c.decodeIfPresent(Bool.self, forKey: .hasAttentionSinks) ?? false
+        ropeAttentionFactor = try c.decodeIfPresent(Float.self, forKey: .ropeAttentionFactor) ?? 1
+        ropeOriginalContext = try c.decodeIfPresent(Int.self, forKey: .ropeOriginalContext) ?? 0
+        qkvClamp = try c.decodeIfPresent(Float.self, forKey: .qkvClamp) ?? 0
+        unitQKNorm = try c.decodeIfPresent(Bool.self, forKey: .unitQKNorm) ?? false
     }
 }

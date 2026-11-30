@@ -97,8 +97,9 @@ final class GGUFModel: GGUFEvaluator {
         let globals = try GGUFGlobalWeights(store: store, config: config)
         self.globals = globals
         layers = try (0..<config.layerCount).map { try GGUFLayerWeights.load($0, store: store, config: config) }
-        fullRope = GGUFRope.table(config: config, sliding: false, factors: globals.ropeFactors)
-        slidingRope = GGUFRope.table(config: config, sliding: true, factors: globals.ropeFactors)
+        let ropeFactors = globals.ropeFactors(context: self.maxContext, config: config)
+        fullRope = GGUFRope.table(config: config, sliding: false, factors: ropeFactors)
+        slidingRope = GGUFRope.table(config: config, sliding: true, factors: ropeFactors)
         deltaLayers = shapes.map { shape in config.deltaNet.flatMap { shape.deltaNet ? GGUFDeltaNetLayer(sizes: $0) : nil } }
         if let moe = config.moe { expertUse = shapes.map { $0.moe ? [Int](repeating: 0, count: moe.expertCount) : [] } }
         allocateCache()
@@ -347,6 +348,8 @@ final class GGUFModel: GGUFEvaluator {
         case .rms:
             GGUFKernels.rmsNorm(x, weight: weight, rows: rows, columns: columns, epsilon: config.normEpsilon, into: output,
                                 weightStride: weightStride)
+            // RMSNorm にもバイアスがあれば足す（Phi-3.5-MoE。GPU の rms_norm も同じ）
+            if let bias, weightStride == 0 { MiniMath.addBias(bias, to: output, rows: rows, columns: columns) }
         case .layer:
             GGUFKernels.layerNorm(x, weight: weight, bias: bias, rows: rows, columns: columns, epsilon: config.normEpsilon,
                                   into: output, weightStride: weightStride)
@@ -389,6 +392,7 @@ final class GGUFModel: GGUFEvaluator {
             outputGate = gate
         } else {
             linear(layer.query, bias: layer.queryBias, input: input, count: n, output: qs)
+            if config.qkvClamp > 0 { GGUFKernels.clamp(qs, count: n * q, limit: config.qkvClamp) }
         }
         if config.qkNormAfterRope { rotate(qs, heads: shape.headCount, layer: index, count: n) }
         if let norm = layer.queryNorm {
@@ -400,8 +404,10 @@ final class GGUFModel: GGUFEvaluator {
         if shape.kvLayer == index, let keyMatrix = layer.key {
             let ks = newKeys.reserve(n * kv), vs = newValues.reserve(n * kv)
             linear(keyMatrix, bias: layer.keyBias, input: input, count: n, output: ks)
+            if config.qkvClamp > 0 { GGUFKernels.clamp(ks, count: n * kv, limit: config.qkvClamp) }
             if let value = layer.value {
                 linear(value, bias: layer.valueBias, input: input, count: n, output: vs)
+                if config.qkvClamp > 0 { GGUFKernels.clamp(vs, count: n * kv, limit: config.qkvClamp) }
             } else {
                 // Gemma 4: v が無ければ、正規化する前の k を使う
                 vs.update(from: ks, count: n * kv)
@@ -628,7 +634,8 @@ final class GGUFModel: GGUFEvaluator {
         linear(gate, bias: nil, input: rows, count: m, output: gateRows)
         if let bias = moe.upBias { MiniMath.addBias(bias + expert * ff, to: upRows, rows: m, columns: ff) }
         if let bias = moe.gateBias { MiniMath.addBias(bias + expert * ff, to: gateRows, rows: m, columns: ff) }
-        expertActivation(sizes.activation, clampLimit: sizes.clampLimit, gate: gateRows, up: upRows, count: m * ff)
+        expertActivation(sizes.activation, clampLimit: sizes.clampLimit, clampsGate: sizes.clampsGate, gate: gateRows, up: upRows,
+                         count: m * ff)
         let result = expertOut.reserve(m * d)
         linear(down, bias: moe.downBias.map { $0 + expert * d }, input: gateRows, count: m, output: result)
         for (slot, member) in members.enumerated() {
@@ -658,17 +665,20 @@ final class GGUFModel: GGUFEvaluator {
             }
             MiniVector.scaleAdd(result + token * d, scale, out + token * d, out + token * d, d)
         }
+        // Cohere2 MoE: (専門家 + 共通の専門家) × 0.5
+        if sizes.sharedMixScale != 1 { MiniVector.scale(out, sizes.sharedMixScale, out, n * d) }
     }
 
     /// gate = act(gate) × up。SiLU（抑えない）と GELU は、まとめて計算する速いほうを使う
-    private func expertActivation(_ activation: GGUFModelConfig.MoE.Activation, clampLimit: Float, gate: Out, up: In, count: Int) {
+    private func expertActivation(_ activation: GGUFModelConfig.MoE.Activation, clampLimit: Float, clampsGate: Bool = false,
+                                  gate: Out, up: In, count: Int) {
         switch activation {
         case .silu where clampLimit == 0:
             GGUFKernels.gatedActivation(.silu, gate: gate, up: up, count: count, scratch: scratch.reserve(count))
         case .gelu:
             GGUFKernels.gatedActivation(.gelu, gate: gate, up: up, count: count, scratch: scratch.reserve(count))
         default:
-            GGUFExperts.activate(activation, clampLimit: clampLimit, gate: gate, up: up, count: count)
+            GGUFExperts.activate(activation, clampLimit: clampLimit, clampsGate: clampsGate, gate: gate, up: up, count: count)
         }
     }
 

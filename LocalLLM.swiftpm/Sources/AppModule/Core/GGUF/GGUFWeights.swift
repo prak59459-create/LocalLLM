@@ -199,7 +199,13 @@ struct GGUFLayerWeights {
             feedForwardNorm = store.vector(prefix + name + ".weight")
             feedForwardNormBias = store.vector(prefix + name + ".bias")
         }
-        if config.hasQKNorm {
+        if config.unitQKNorm {
+            // Llama 4: RoPE を使う層だけ、重みのない（すべて 1 の）RMSNorm
+            if shape.usesRope {
+                queryNorm = GGUFUnitWeights.ones(shape.headSize)
+                keyNorm = GGUFUnitWeights.ones(shape.headSize)
+            }
+        } else if config.hasQKNorm {
             queryNorm = store.vector(prefix + "attn_q_norm.weight")
             keyNorm = store.vector(prefix + "attn_k_norm.weight")
             if !config.qkNormIsFull {
@@ -274,8 +280,16 @@ struct GGUFMoEWeights {
         upBias = store.vector(prefix + "ffn_up_exps.bias")
         downBias = store.vector(prefix + "ffn_down_exps.bias")
         if store.has(prefix + "ffn_up_shexp.weight") {
-            sharedGate = try store.matrix(prefix + "ffn_gate_shexp.weight")
-            sharedUp = try store.matrix(prefix + "ffn_up_shexp.weight")
+            if store.has(prefix + "ffn_gate_shexp.weight") {
+                sharedGate = try store.matrix(prefix + "ffn_gate_shexp.weight")
+                sharedUp = try store.matrix(prefix + "ffn_up_shexp.weight")
+            } else {
+                // gate と up が 1 つ（[2ff][d]: 前半が gate、後半が up。llama.cpp の LLM_FFN_SWIGLU）
+                let fused = try store.matrix(prefix + "ffn_up_shexp.weight")
+                let ff = fused.rows / 2
+                sharedGate = fused.slice(0..<ff)
+                sharedUp = fused.slice(ff..<(2 * ff))
+            }
             sharedDown = try store.matrix(prefix + "ffn_down_shexp.weight")
         }
         sharedRouter = store.vector(prefix + "ffn_gate_inp_shexp.weight")
@@ -307,6 +321,21 @@ struct GGUFDeltaNetWeights {
 }
 
 /// 層の外の重み
+/// すべて 1 の重み（重みのない正規化を、重みのある正規化の計算で行うため）。アプリが終わるまで置いておく
+enum GGUFUnitWeights {
+    private static let capacity = 1 << 14
+    private static let storage: UnsafeMutablePointer<Float> = {
+        let pointer = UnsafeMutablePointer<Float>.allocate(capacity: capacity)
+        pointer.initialize(repeating: 1, count: capacity)
+        return pointer
+    }()
+
+    static func ones(_ count: Int) -> UnsafePointer<Float> {
+        precondition(count <= capacity, "unit weights: \(count) > \(capacity)")
+        return UnsafePointer(storage)
+    }
+}
+
 struct GGUFGlobalWeights {
     var embedding: GGUFMatrix
     var positions: GGUFMatrix?
@@ -315,6 +344,9 @@ struct GGUFGlobalWeights {
     var outputNorm: UnsafePointer<Float>?
     var outputNormBias: UnsafePointer<Float>?
     var ropeFactors: UnsafePointer<Float>?
+    /// LongRoPE（Phi-3.5・Phi-4 mini）の周波数の割り算。短い文脈用と長い文脈用（rope_freqs が無いときに使う）
+    var ropeFactorsShort: UnsafePointer<Float>?
+    var ropeFactorsLong: UnsafePointer<Float>?
     /// 層ごとの入力（Gemma 4）
     var perLayerEmbedding: GGUFMatrix?
     var perLayerProjection: GGUFMatrix?
@@ -329,11 +361,23 @@ struct GGUFGlobalWeights {
         outputNorm = store.vector("output_norm.weight") ?? store.vector("token_embd_norm.weight")
         outputNormBias = store.vector("output_norm.bias")
         ropeFactors = store.vector("rope_freqs.weight")
+        ropeFactorsShort = store.vector("rope_factors_short.weight")
+        ropeFactorsLong = store.vector("rope_factors_long.weight")
         if config.perLayerInputSize > 0 {
             perLayerEmbedding = try store.matrix("per_layer_token_embd.weight")
             perLayerProjection = try store.matrix("per_layer_model_proj.weight")
             perLayerProjectionNorm = try store.requiredVector("per_layer_proj_norm.weight")
         }
+    }
+}
+
+extension GGUFGlobalWeights {
+    /// 文脈の長さ context で使う、RoPE の周波数の割り算（llama.cpp の get_rope_factors: rope_freqs があればそれ、
+    /// 無ければ、学習したときの長さより長い文脈なら long、そうでなければ short）
+    func ropeFactors(context: Int, config: GGUFModelConfig) -> UnsafePointer<Float>? {
+        if let ropeFactors { return ropeFactors }
+        let original = config.ropeOriginalContext > 0 ? config.ropeOriginalContext : config.contextLength
+        return context > original ? ropeFactorsLong : ropeFactorsShort
     }
 }
 

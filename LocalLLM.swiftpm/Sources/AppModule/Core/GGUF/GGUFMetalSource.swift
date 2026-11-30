@@ -66,6 +66,7 @@ enum GGUFMetalSource {
         case attentionScoresHalf = "attention_scores_half"
         case attentionCombineHalf = "attention_combine_half"
         case storeKV = "store_kv"
+        case clampValues = "clamp_values"
         /// Gated DeltaNet（Qwen3.5）: 短い畳み込み・その記録の更新・記憶の更新（数字はキーのヘッドの大きさ ÷ 8）
         case deltaConvolve = "delta_convolve"
         case deltaHistory = "delta_history"
@@ -1311,6 +1312,15 @@ enum GGUFMetalSource {
         valueCache[a.outOffset + gid] = half(clamp(values[gid], -65504.0f, 65504.0f));
     }
 
+    // 値を ±scale に抑える（outOffset から count 個。DBRX・OLMo の clamp_kqv）。gid = 要素
+    kernel void clamp_values(device float *x [[buffer(0)]],
+                             constant Args &a [[buffer(1)]],
+                             uint gid [[thread_position_in_grid]]) {
+        if (gid >= a.count) { return; }
+        uint index = a.outOffset + gid;
+        x[index] = clamp(x[index], -a.scale, a.scale);
+    }
+
     // KV キャッシュの 4 個ずつ（Float か半精度。ふだんは半精度、Float で計算した正解と比べるテストだけ Float）
     template <typename T> struct KVQuad {};
     template <> struct KVQuad<float> { typedef packed_float4 packed; };
@@ -1712,6 +1722,8 @@ enum GGUFMetalSource {
         for (uint e = tid; e < count; e += threads) {
             float v = row[e] + (((a.flags & 1u) != 0u) ? routerBias[e] : 0.0f);
             probs[e] = v;
+            // 8: 選ぶときのバイアスを、確率にする前の値に足す（Kolibri-1）
+            if ((a.flags & 8u) != 0u) { choice[e] = v + selectionBias[e]; }
             peak = max(peak, v);
         }
         if (gating == 0u) {
@@ -1732,8 +1744,10 @@ enum GGUFMetalSource {
                 probs[e] = sqrt(v > 20.0f ? v : log(1.0f + exp(v)));
             }
         }
-        for (uint e = tid; e < count; e += threads) {
-            choice[e] = probs[e] + (((a.flags & 2u) != 0u) ? selectionBias[e] : 0.0f);
+        if ((a.flags & 8u) == 0u) {
+            for (uint e = tid; e < count; e += threads) {
+                choice[e] = probs[e] + (((a.flags & 2u) != 0u) ? selectionBias[e] : 0.0f);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         // 組: 組ごとの上位 2 つの合計で、使う組を選ぶ（ほかの組の専門家は選ばない）
@@ -1921,7 +1935,8 @@ enum GGUFMetalSource {
     template <uint FMT>
     inline float row_scale(ExpertMatrix m, uint row) { return FMT == 8u ? m.scales[row] : 1.0f; }
 
-    // 専門家の FFN の活性化 act(g) × u（flags: 8 GELU・16 ReLU・32 gpt-oss、ほかは SiLU。limit > 0 なら SiLU を抑える）
+    // 専門家の FFN の活性化 act(g) × u（flags: 8 GELU・16 ReLU・32 gpt-oss、ほかは SiLU。limit > 0 なら SiLU を抑える。
+    // 2048 なら、上限を SiLU の前の g に掛ける: silu(min(g, limit)) × clamp(u, ±limit)。Maple）
     inline float expert_activation(float g, float u, uint flags, float limit) {
         if ((flags & 8u) != 0u) { return gelu(g) * u; }
         if ((flags & 16u) != 0u) { return max(g, 0.0f) * u; }
@@ -1930,6 +1945,7 @@ enum GGUFMetalSource {
             float y = clamp(u, -7.0f, 7.0f);
             return x / (1.0f + exp(-1.702f * x)) * (y + 1.0f);
         }
+        if (limit > 0.0f && (flags & 2048u) != 0u) { return silu(min(g, limit)) * clamp(u, -limit, limit); }
         if (limit > 0.0f) { return min(silu(g), limit) * clamp(u, -limit, limit); }
         return silu(g) * u;
     }
@@ -2113,7 +2129,10 @@ enum GGUFMetalSource {
             sum += w * y[entry * a.columns + gid.x];
         }
         uint index = gid.y * a.columns + gid.x;
-        out[index] = (((a.flags & 1024u) != 0u) ? out[index] : 0.0f) + sum;
+        float total = (((a.flags & 1024u) != 0u) ? out[index] : 0.0f) + sum;
+        // 2048: 合計に scale を掛ける（Cohere2 MoE の (専門家 + 共通の専門家) × 0.5）
+        if ((a.flags & 2048u) != 0u) { total *= a.scale; }
+        out[index] = total;
     }
 
     // 共通の専門家の出力 out[t] に sigmoid(gate · x_t) を掛ける（Qwen2-MoE。threadgroup 1 つで 1 トークン）。

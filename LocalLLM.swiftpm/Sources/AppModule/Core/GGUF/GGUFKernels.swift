@@ -56,6 +56,13 @@ struct GGUFMatrix {
     }
 }
 
+extension GGUFKernels {
+    /// x を ±limit に抑える（その場で。DBRX・OLMo の clamp_kqv）
+    static func clamp(_ x: UnsafeMutablePointer<Float>, count: Int, limit: Float) {
+        for index in 0..<count { x[index] = min(max(x[index], -limit), limit) }
+    }
+}
+
 /// 並列に計算するときの作業用メモリ。
 ///
 /// 行列の行を「まとまり」に分け、空いているコアが次のまとまりを取っていく（DispatchQueue.concurrentPerform）。

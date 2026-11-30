@@ -245,6 +245,11 @@ def build(name, spec, path, seed):
         w.add_tensor("output.bias", bias(VOCAB))
     if spec.get("rope_freqs"):
         w.add_tensor("rope_freqs.weight", np.array([1.0, 1.5, 3.0, 8.0], dtype=np.float32)[: (spec["rope_dims"] or head_dim) // 2])
+    if spec.get("rope_factors"):
+        # LongRoPE（Phi-3.5・Phi-4 mini）: 学習した長さまでは short、それより長い文脈では long の割り算
+        pairs = (spec["rope_dims"] or head_dim) // 2
+        w.add_tensor("rope_factors_short.weight", np.array([1.0, 1.1, 1.4, 2.0], dtype=np.float32)[:pairs])
+        w.add_tensor("rope_factors_long.weight", np.array([1.0, 2.5, 6.0, 15.0], dtype=np.float32)[:pairs])
     for i in range(layers):
         p = f"blk.{i}."
         q, kv, ff = heads[i] * head_dim, kv_heads[i] * head_dim, ffs[i]
@@ -290,7 +295,8 @@ def build(name, spec, path, seed):
             w.add_tensor(p + spec["ffn_norm_name"] + ".weight", norm(DIM))
             if spec["norm_bias"]:
                 w.add_tensor(p + spec["ffn_norm_name"] + ".bias", bias(DIM))
-        if moe and i >= moe.get("dense_lead", 0):
+        # every: (層の番号 + 1) が every の倍数の層だけ専門家（Llama 4 の interleave_moe_layer_step）
+        if moe and i >= moe.get("dense_lead", 0) and (i + 1) % moe.get("every", 1) == 0:
             e, f = moe["experts"], (ff if dense_sized else moe["ff"])
             w.add_tensor(p + "ffn_gate_inp.weight", mat(e, DIM))
             if moe.get("router_bias"):
@@ -307,7 +313,12 @@ def build(name, spec, path, seed):
                 w.add_tensor(p + "ffn_gate_exps.bias", (0.1 * rng.standard_normal((e, f))).astype(np.float32))
                 w.add_tensor(p + "ffn_up_exps.bias", (0.1 * rng.standard_normal((e, f))).astype(np.float32))
                 w.add_tensor(p + "ffn_down_exps.bias", (0.1 * rng.standard_normal((e, DIM))).astype(np.float32))
-            if moe.get("shared"):
+            if moe.get("shared") and moe.get("shared_fused"):
+                # gate と up を 1 つにまとめた共通の専門家（[2 × sf][d]: 前半が gate、後半が up。Granite 4.1）
+                sf = moe["shared"]
+                w.add_tensor(p + "ffn_up_shexp.weight", np.concatenate([mat(sf, DIM), mat(sf, DIM)]))
+                w.add_tensor(p + "ffn_down_shexp.weight", mat(DIM, sf))
+            elif moe.get("shared"):
                 sf = moe["shared"]
                 w.add_tensor(p + "ffn_gate_shexp.weight", mat(sf, DIM))
                 w.add_tensor(p + "ffn_up_shexp.weight", mat(sf, DIM))
@@ -590,6 +601,52 @@ SPECIAL_MOE = {
         experts=4, used=2, ff=16, shared=24, shared_gate=True, merged=True)),
 }
 
+# さらにあとから足した MoE の構造（前の構造の乱数の種とトークンを変えないよう、いちばん後ろに並べる）
+MORE_MOE_SPECS = {
+    # 前後の正規化・層ごとの直近を見る並び（RoPE はその層だけ）・共通の専門家・選ぶときのバイアス・sigmoid
+    "kolibri1": dict(qk_norm="head", post_norms=True, output=True, layers=5,
+                     meta={"attention.sliding_window": 4, "attention.sliding_window_pattern": [1, 1, 0, 1, 0],
+                           "expert_shared_count": 1, "expert_weights_norm": True, "expert_gating_func": 2},
+                     moe=dict(experts=4, used=2, ff=16, shared=24, probs_b=True)),
+    # 層ごとの直近を見る並び（RoPE はその層だけ）・SiLU の前の gate に上限（swiglu_clamp_exp）
+    "maple": dict(qk_norm="head", output=True, layers=5,
+                  meta={"attention.sliding_window": 4, "attention.sliding_window_pattern": [1, 1, 0, 1, 0],
+                        "swiglu_clamp_exp": 0.5},
+                  moe=dict(experts=4, used=2, ff=16)),
+    # Phi-3.5-MoE: RMSNorm にバイアス・q k v o と出力のバイアス・LongRoPE（短い文脈なので short の割り算）。
+    # llama.cpp は文脈の長さを 256 の倍数に切り上げる（64 → 256）ので、学習した長さは 256 にする
+    "phimoe": dict(norm_bias=True, qkv_bias=True, o_bias=True, output=True, output_bias=True, rope_factors=True,
+                   meta={"rope.scaling.attn_factor": 1.19, "rope.scaling.original_context_length": 256},
+                   moe=dict(experts=4, used=2, dense_sized=True)),
+    # Phi-3 の LongRoPE: 文脈が学習した長さを超えなければ short、超えれば long の割り算と、cos / sin × attn_factor
+    # （llama.cpp の文脈は 256 に切り上げられるので、学習した長さ 256 なら short、32 なら long）
+    "phi3-longrope": dict(arch="phi3", qkv="fused", ffn="fused", output=True, rope_factors=True,
+                          meta={"rope.scaling.attn_factor": 1.19, "rope.scaling.original_context_length": 256}),
+    "phi3-longrope-long": dict(arch="phi3", qkv="fused", ffn="fused", output=True, rope_factors=True,
+                               meta={"rope.scaling.attn_factor": 1.19, "rope.scaling.original_context_length": 32}),
+    # Granite 4.1（granite_swa）: Granite の倍率・注意のシンク・直近を見る並びと RoPE の並び・
+    # gate と up をまとめた共通の専門家
+    "granite_swa": dict(o_bias=True, sinks=True, layers=5,
+                        meta={"logit_scale": 4.0, "residual_scale": 0.5, "embedding_scale": 3.0, "attention.scale": 0.3,
+                              "attention.sliding_window": 4, "attention.sliding_window_pattern": [1, 1, 0, 1, 0],
+                              "attention.rope_pattern": [1, 1, 0, 1, 1]},
+                        moe=dict(experts=4, used=2, dense_sized=True, shared=24, shared_fused=True)),
+    # Cohere2 MoE: 注意と FFN を同じ LayerNorm の出力から・4 層ごとに最初の 1 層が全体を見る・先頭のふつうの層・
+    # (専門家 + 共通の専門家) × 0.5・logits × logit_scale
+    "cohere2moe": dict(norm="layer", ffn_norm=False, output=True, layers=5,
+                       meta={"logit_scale": 0.5, "attention.sliding_window": 4, "leading_dense_block_count": 1,
+                             "expert_shared_count": 1, "expert_weights_norm": True, "expert_gating_func": 2,
+                             "expert_weights_scale": 1.5},
+                       moe=dict(experts=4, used=2, ff=16, shared=24, dense_lead=1)),
+    # DBRX: LayerNorm（バイアスなし）・q k v をまとめた射影の値を ±clamp_kqv に抑える・FFN の前の正規化は attn_output_norm
+    "dbrx": dict(norm="layer", qkv="fused", output=True, ffn_norm_name="attn_output_norm",
+                 meta={"attention.clamp_kqv": 0.8}, moe=dict(experts=4, used=2, dense_sized=True)),
+    # Llama 4: 2 層ごとに専門家（sigmoid で 1 つ、重みは FFN の入力に・共通の専門家）・4 層ごとに RoPE なし・
+    # RoPE を使う層は q・k を重みのない RMSNorm で（RoPE のあと）
+    "llama4": dict(output=True, layers=5, meta={"interleave_moe_layer_step": 2},
+                   moe=dict(experts=4, used=1, ff=16, shared=16, shared_key=False, every=2)),
+}
+
 
 def reference_or_error(path, tokens):
     """llama.cpp で読めなければ、その理由（読み込みのログ）を返す"""
@@ -609,7 +666,7 @@ def reference_or_error(path, tokens):
 
 
 def main():
-    every = list(SPECS) + list(SPECIAL) + list(MOE_SPECS) + list(SPECIAL_MOE)
+    every = list(SPECS) + list(SPECIAL) + list(MOE_SPECS) + list(SPECIAL_MOE) + list(MORE_MOE_SPECS)
     names = sys.argv[1:] or every
     rng = np.random.default_rng(7)
     failed = []
@@ -621,7 +678,7 @@ def main():
         if name in SPECIAL or name in SPECIAL_MOE:
             {**SPECIAL, **SPECIAL_MOE}[name](path, seed=2000 + index)
         else:
-            build(name, {**SPECS, **MOE_SPECS}[name], path, seed=2000 + index)
+            build(name, {**SPECS, **MOE_SPECS, **MORE_MOE_SPECS}[name], path, seed=2000 + index)
         logits, error = reference_or_error(path, tokens)
         if logits is None:
             failed.append(name)

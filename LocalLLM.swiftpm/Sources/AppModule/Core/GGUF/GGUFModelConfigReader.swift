@@ -19,7 +19,7 @@ extension GGUFModelConfig {
         var rules = Rules()
         switch family {
         case .llama, .mistral3, .internlm2, .xverse, .baichuan, .ernie45, .granite, .granitemoe, .minicpm, .smollm3, .maincoder, .chatglm,
-             .deepseek, .bailingmoe, .ernie45moe:
+             .deepseek, .bailingmoe, .ernie45moe, .graniteSWA, .llama4:
             rules.splitPairs = false
         case .glm4:
             // 画像も扱う版（GLM-4V）は M-RoPE（文章だけなら NEOX と同じ）
@@ -32,12 +32,19 @@ extension GGUFModelConfig {
             rules.splitPairs = false
             rules.norm = .layer
             rules.parallel = true
+        case .cohere2moe:
+            // 注意と FFN を同じ正規化の出力から並べて計算する。正規化は RMS の値があれば RMSNorm、無ければ LayerNorm
+            rules.splitPairs = false
+            rules.norm = file.archDouble("attention.layer_norm_rms_epsilon") != nil ? .rms : .layer
+            rules.parallel = true
         case .olmo:
             rules.splitPairs = false
             rules.norm = .layer
+        case .dbrx:
+            rules.norm = .layer
         case .qwen, .qwen2, .qwen2vl, .qwen3, .qwen3vl, .phi3, .exaone, .seedOSS, .openelm, .lfm2, .qwen35, .qwen2moe, .qwen3moe, .olmoe,
              .qwen3vlmoe, .glm4moe, .dots1, .smallthinker, .lfm2moe, .qwen35moe, .hunyuanMoE, .minimaxM2, .bailingmoe2, .exaoneMoE,
-             .hyV3, .mellum, .afmoe, .gptOSS, .flint:
+             .hyV3, .mellum, .afmoe, .gptOSS, .flint, .kolibri1, .maple, .phimoe:
             break
         case .plamo:
             rules.parallel = true
@@ -144,6 +151,9 @@ extension GGUFModelConfig {
         ropeScale = rope.scale
         yarn = rope.yarn
         slidingRopeScale = rope.slidingScale
+        // llama.cpp は attn_factor を cos / sin に掛ける（YaRN のときは YaRN の倍率に入れてある）
+        ropeAttentionFactor = rope.yarn == nil ? Float(file.archDouble("rope.scaling.attn_factor") ?? 1) : 1
+        ropeOriginalContext = file.archInt("rope.scaling.original_context_length") ?? (file.archInt("context_length") ?? 0)
         contextLength = try Self.usableContext(file, family: family, trained: contextLength, yarn: yarn,
                                                learnedPositions: rules.learnedPositions)
 
@@ -160,20 +170,34 @@ extension GGUFModelConfig {
                                                                      shape: shapes[firstAttention])
         convolutionLength = Self.lfm2Families.contains(family) ? (file.archInt("shortconv.l_cache") ?? 3) : 0
         hasValueNorm = family == .gemma4
-        qkNormAfterRope = family == .maincoder || family == .hunyuanMoE
+        qkNormAfterRope = family == .maincoder || family == .hunyuanMoE || family == .llama4
+        if family == .llama4 {
+            // Llama 4: RoPE を使う層の q・k を、重みのない RMSNorm で（RoPE のあと）。128 個の専門家の Maverick は使わない
+            unitQKNorm = (moe?.expertCount ?? 0) != 128
+            if unitQKNorm { (hasQKNorm, qkNormIsFull) = (true, false) }
+        }
         perLayerInputSize = file.has("per_layer_token_embd.weight") ? (file.archInt("embedding_length_per_layer_input") ?? 0) : 0
         if family == .gemma4Assistant {
             drafterOutputSize = try Self.require(file, "embedding_length_out")
         }
         applyScales(family: family, file: file, headSize: fullHead, gemmaEmbedding: rules.gemmaEmbedding)
 
+        if family == .llama4 {
+            // sliding_window = 0 の Llama 4 は、llama.cpp でも温度の調整の値が無くて動かない。直近を見る層の底が違うものは扱えない
+            if file.archInt("attention.sliding_window") == 0 {
+                throw GGUFError.unsupportedArchitecture("llama4 (sliding_window = 0)")
+            }
+            if let swaBase = file.archDouble("rope.freq_base_swa"), Float(swaBase) != ropeBase {
+                throw GGUFError.unsupportedArchitecture("llama4 (rope.freq_base_swa)")
+            }
+        }
         if family == .baichuan && layerCount != 32 {
             // llama.cpp は 7B（32 層）だけ RoPE、それ以外は ALiBi
             throw GGUFError.unsupportedArchitecture("baichuan (ALiBi)")
         }
-        if family == .olmo, (file.archDouble("attention.clamp_kqv") ?? 0) > 0 {
-            throw GGUFError.unsupportedArchitecture("olmo (clamp_kqv)")
-        }
+        // q・k・v の射影の値を ±clamp_kqv に抑える（llama.cpp の build_qkv。DBRX・OLMo）
+        let clamp = Float(file.archDouble("attention.clamp_kqv") ?? 0)
+        qkvClamp = clamp > 0 ? clamp : 0
         try validateTensors(file)
     }
 
@@ -205,10 +229,12 @@ extension GGUFModelConfig {
         // EXAONE MoE の直近だけを見る層は、全体と同じ底（llama.cpp の get_rope_params）
         if family == .exaoneMoE { slidingBase = base }
         // Flint は直近だけを見る層の底を読まず、llama.cpp の既定（10000）のまま
-        if family == .flint { slidingBase = 10000 }
+        if family == .flint || family == .graniteSWA { slidingBase = 10000 }
+        // Kolibri-1 は直近だけを見る層の底を読まず、全体と同じ底
+        if family == .kolibri1 { slidingBase = base }
         let (scale, yarn) = ropeScaling(file)
         // llama.cpp: 直近だけを見る層は、系列によって全体と同じ倍率か、伸ばさない（1）
-        let scalesSliding: Set<Family> = [.gemma2, .cohere2, .exaone4, .exaoneMoE, .gptOSS]
+        let scalesSliding: Set<Family> = [.gemma2, .cohere2, .exaone4, .exaoneMoE, .gptOSS, .kolibri1, .maple, .cohere2moe]
         return (dimensions, slidingDimensions, base, slidingBase, scale, yarn, scalesSliding.contains(family) ? scale : 1)
     }
 
@@ -273,11 +299,14 @@ extension GGUFModelConfig {
         var shared = 0
         if sharedExpertFamilies.contains(family) {
             shared = (0..<layers).lazy.compactMap { file.tensor("blk.\($0).ffn_up_shexp.weight")?.dimensions.dropFirst().first }.first ?? 0
+            // gate と up が 1 つにまとまっている（ffn_gate_shexp が無く、ffn_up_shexp が 2 × ff 行。Granite 4.1）
+            if shared > 0, Self.hasFusedSharedExpert(file, layers: layers) { shared /= 2 }
         }
         let gated = shared > 0 && (0..<layers).contains { file.has("blk.\($0).ffn_gate_inp_shexp.weight") }
         let ff: Int = merged ? up.dimensions[1] / 2 : up.dimensions[1]
         let normalize = normalizesExpertWeights(family, file: file)
-        let scale = Float(file.archDouble("expert_weights_scale") ?? 0)
+        // llama.cpp が倍率を 1 に決めている系列は、メタデータに書いてあっても使わない
+        let scale = unitScaleFamilies.contains(family) ? 0 : Float(file.archDouble("expert_weights_scale") ?? 0)
         var moe = MoE(expertCount: count, expertsUsed: used, expertFeedForward: ff, sharedFeedForward: shared, sharedGated: gated,
                       normalizeWeights: normalize, weightScale: scale)
         moe.gating = expertGating(family, file: file)
@@ -287,12 +316,41 @@ extension GGUFModelConfig {
             moe.activation = .relu
             moe.routesFromLayerInput = true
         }
+        // Kolibri-1: 選ぶときは振り分けの値 + バイアスの上位、重みはバイアスを足さない値の sigmoid
+        if family == .kolibri1 { moe.selectionBiasOnLogits = true }
+        // Cohere2 MoE: 共通の専門家がある層は (専門家 + 共通の専門家) × 0.5
+        if family == .cohere2moe { moe.sharedMixScale = 0.5 }
+        // Llama 4: sigmoid で 1 つ選び、重みは専門家の FFN の入力に掛ける（合計で割らない）
+        if family == .llama4 {
+            moe.gating = .sigmoid
+            moe.weightsBeforeFeedForward = true
+        }
+        if family == .maple {
+            // Maple: silu(min(gate, l)) × clamp(up, ±l)（l は swiglu_clamp_exp。層ごとの値が同じときだけ）
+            moe.clampLimit = try swigluClamp(file, layers: layers)
+            moe.clampsGate = moe.clampLimit > 0
+        }
         if let groups = file.archInt("expert_group_count"), groups > 1 {
             guard count % groups == 0 else { throw GGUFError.unsupportedArchitecture("\(file.architecture) (expert groups)") }
             moe.groupCount = groups
             moe.groupsUsed = min(groups, max(1, file.archInt("expert_group_used_count") ?? groups))
         }
         return moe
+    }
+
+    /// swiglu_clamp_exp（1 つの値か、層ごとの並び）。層ごとに違う値には対応していない
+    private static func swigluClamp(_ file: GGUFFile, layers: Int) throws -> Float {
+        let key = "\(file.architecture).swiglu_clamp_exp"
+        if let values = file.metadata[key]?.floatArray {
+            let used = values.prefix(layers).filter { $0 > 1e-6 }
+            guard let first = used.first else { return 0 }
+            guard used.count == min(values.count, layers), used.allSatisfy({ $0 == first }) else {
+                throw GGUFError.unsupportedArchitecture("\(file.architecture) (swiglu_clamp_exp per layer)")
+            }
+            return first
+        }
+        let value = file.double(key) ?? 0
+        return value > 1e-6 ? Float(value) : 0
     }
 
     /// 専門家の gate・up の重み（どれか 1 つ。gate と up がまとまっているものも）
@@ -310,9 +368,9 @@ extension GGUFModelConfig {
     /// 選んだ専門家の重みを合計で割るか（llama.cpp の各系列の norm_w）
     private static func normalizesExpertWeights(_ family: Family, file: GGUFFile) -> Bool {
         switch family {
-        case .qwen2moe, .olmoe, .deepseek, .gptOSS:
+        case .qwen2moe, .olmoe, .deepseek, .gptOSS, .llama4:
             return false
-        case .bailingmoe, .glm4moe, .dots1, .bailingmoe2, .exaoneMoE, .hyV3, .afmoe, .flint:
+        case .bailingmoe, .glm4moe, .dots1, .bailingmoe2, .exaoneMoE, .hyV3, .afmoe, .flint, .kolibri1, .cohere2moe:
             return file.bool("\(file.architecture).expert_weights_norm") ?? false
         case .mellum:
             return file.bool("mellum.expert_weights_norm") ?? true
@@ -324,8 +382,8 @@ extension GGUFModelConfig {
     /// 振り分けの値から確率を出す方法（llama.cpp の expert_gating_func。決まっている系列はその値）
     private static func expertGating(_ family: Family, file: GGUFFile) -> MoE.Gating {
         switch family {
-        case .glm4moe, .hyV3, .afmoe:
-            // GLM-4.5・HY V3・AFMoE は書いていなければ sigmoid
+        case .glm4moe, .hyV3, .afmoe, .kolibri1, .cohere2moe:
+            // GLM-4.5・HY V3・AFMoE・Kolibri-1・Cohere2 MoE は書いていなければ sigmoid
             return gatingKey(file, otherwise: .sigmoid)
         case .dots1, .smallthinker, .lfm2moe, .minimaxM2, .bailingmoe2, .exaoneMoE, .mellum, .flint:
             return gatingKey(file, otherwise: .softmax)
@@ -350,15 +408,25 @@ extension GGUFModelConfig {
     /// 専門家の混合に対応している系列
     static let moeFamilies: Set<Family> = [.qwen2moe, .qwen3moe, .olmoe, .granitemoe, .llama, .qwen3vlmoe, .deepseek, .ernie45moe,
                                            .bailingmoe, .glm4moe, .dots1, .smallthinker, .lfm2moe, .qwen35moe, .hunyuanMoE, .minimaxM2,
-                                           .bailingmoe2, .exaoneMoE, .hyV3, .mellum, .afmoe, .gptOSS, .flint]
+                                           .bailingmoe2, .exaoneMoE, .hyV3, .mellum, .afmoe, .gptOSS, .flint, .kolibri1, .maple,
+                                           .phimoe, .graniteSWA, .cohere2moe, .dbrx, .llama4]
+
+    /// 専門家の重みの倍率を llama.cpp が 1 に決めている系列（expert_weights_scale を読まない）
+    private static let unitScaleFamilies: Set<Family> = [.kolibri1, .maple]
 
     /// 共通の専門家（ffn_*_shexp）を足す系列
     private static let sharedExpertFamilies: Set<Family> = [.qwen2moe, .granitemoe, .deepseek, .ernie45moe, .bailingmoe, .glm4moe,
                                                             .dots1, .qwen35moe, .hunyuanMoE, .bailingmoe2, .exaoneMoE, .hyV3,
-                                                            .afmoe, .flint]
+                                                            .afmoe, .flint, .kolibri1, .graniteSWA, .cohere2moe, .llama4]
+
+    /// 共通の専門家の gate と up が 1 つにまとまっているか（ffn_gate_shexp が無い）
+    static func hasFusedSharedExpert(_ file: GGUFFile, layers: Int) -> Bool {
+        guard let layer = (0..<layers).first(where: { file.has("blk.\($0).ffn_up_shexp.weight") }) else { return false }
+        return !file.has("blk.\(layer).ffn_gate_shexp.weight")
+    }
 
     /// 注意のシンクを使う系列
-    private static let sinkFamilies: Set<Family> = [.gptOSS, .flint]
+    private static let sinkFamilies: Set<Family> = [.gptOSS, .flint, .graniteSWA]
 
     /// LFM2 の形（短い畳み込みの層と注意の層）・Qwen3.5 の形（Gated DeltaNet と、出力にゲートがある注意）の系列
     private static let lfm2Families: Set<Family> = [.lfm2, .lfm2moe]
@@ -393,9 +461,15 @@ extension GGUFModelConfig {
     /// 使える文脈の長さ（伸ばす仕組みのうち使わないものがあれば、その元の長さまで）
     private static func usableContext(_ file: GGUFFile, family: Family, trained: Int, yarn: YaRN?, learnedPositions: Bool) throws -> Int {
         var context = trained
-        if yarn == nil, let original = file.archInt("rope.scaling.original_context_length"), original > 0 {
-            // 学習時より長い文脈に伸ばす仕組みのうち、YaRN 以外は使わないので、学習時の長さまでにする
+        if yarn == nil, !file.has("rope_factors_long.weight"), let original = file.archInt("rope.scaling.original_context_length"),
+           original > 0 {
+            // 学習時より長い文脈に伸ばす仕組みのうち、YaRN と LongRoPE（rope_factors_long）以外は使わないので、学習時の長さまでにする
             context = min(context, original)
+        }
+        if family == .llama4 {
+            // Llama 4 の、8192 トークンずつに区切る注意と、RoPE を使わない層の温度の調整は、8191 番目より前の位置では効かない。
+            // それより長い文脈は使わない（その中では、ふつうの注意と同じ計算になる）
+            context = min(context, 8191)
         }
         if family == .mistral3, (file.archDouble("attention.temperature_scale") ?? 0) != 0 {
             // 長い文脈で q を強める仕組みは、元の長さの中では効かないので、その長さまでにする
@@ -443,6 +517,10 @@ extension GGUFModelConfig {
         case .gemma3: period = 6
         case .gemma4, .gemma4Assistant: period = 5
         case .cohere2, .olmo2: period = 4
+        case .cohere2moe:
+            // 4 層ごとに最初の 1 層が全体を見る（メタデータに並びがあればそれ）
+            guard window > 0 else { return (0, []) }
+            return (window, slidingPattern(file: file, layers: layers, defaultPeriod: 4, denseFirst: true))
         case .lfm2, .lfm2moe:
             // 注意の層はすべて直近だけを見る
             guard window > 0 else { return (0, []) }
@@ -455,7 +533,7 @@ extension GGUFModelConfig {
             period = 4
         case .gptOSS:
             period = 2
-        case .flint:
+        case .flint, .kolibri1, .maple, .graniteSWA:
             // 層ごとの並び（メタデータにある）
             period = 0
         case .smallthinker:
@@ -482,21 +560,26 @@ extension GGUFModelConfig {
     /// その層で位置の回転（RoPE）を使うか
     private static func usesRope(family: Family, file: GGUFFile, layer: Int, sliding: Bool, hasSliding: Bool) -> Bool {
         switch family {
-        case .smollm3:
+        case .smollm3, .llama4:
             // 4 層ごとに 1 層は回転しない（NoPE）
             return (layer + 1) % 4 != 0
         case .afmoe:
             // 4 層ごとに最後の 1 層（全体を見る層）は回転しない
             return (layer + 1) % 4 != 0
-        case .flint:
-            // 層ごとの並び（メタデータの attention.rope_pattern）
-            guard let flags = file.metadata["flint.attention.rope_pattern"]?.intArray, layer < flags.count else { return true }
+        case .flint, .graniteSWA:
+            // 層ごとの並び（メタデータの attention.rope_pattern。無ければすべての層）
+            guard let flags = file.metadata["\(file.architecture).attention.rope_pattern"]?.intArray, layer < flags.count else {
+                return true
+            }
             return flags[layer] != 0
         case .smallthinker:
             // 直近だけを見る層があるモデルは、4 層ごとに最初の 1 層が回転しない
             return !hasSliding || layer % 4 != 0
-        case .cohere2, .exaoneMoE:
-            // 直近だけを見る層だけ回転する
+        case .cohere2moe:
+            // 直近だけを見る層と、先頭のふつうの FFN の層が回転する
+            return sliding || layer < (file.archInt("leading_dense_block_count") ?? 0)
+        case .cohere2, .exaoneMoE, .kolibri1, .maple:
+            // 直近だけを見る層だけ回転する（Kolibri-1・Maple は rope_pattern = 直近を見る層の並び）
             return sliding
         case .exaone4:
             return sliding || !hasSliding
@@ -550,10 +633,10 @@ extension GGUFModelConfig {
             finalSoftcap = Float(file.archDouble("final_logit_softcapping") ?? 30)
         case .gemma3, .gemma4:
             finalSoftcap = Float(file.archDouble("final_logit_softcapping") ?? 0)
-        case .commandR, .cohere2:
+        case .commandR, .cohere2, .cohere2moe:
             let scale = Float(file.archDouble("logit_scale") ?? 0)
             logitScale = scale == 0 ? 1 : scale
-        case .granite, .granitemoe:
+        case .granite, .granitemoe, .graniteSWA:
             let logit = Float(file.archDouble("logit_scale") ?? 1)
             logitScale = logit == 0 ? 1 : 1 / logit
             let residual = Float(file.archDouble("residual_scale") ?? 0)
@@ -648,7 +731,7 @@ extension GGUFModelConfig {
             try check(file, prefix + "ffn_up.weight", rows: ff, columns: d)
         }
         try check(file, prefix + "ffn_down.weight", rows: d, columns: ff)
-        if hasQKNorm {
+        if hasQKNorm && !unitQKNorm {
             let width = qkNormIsFull ? q : shape.headSize
             try checkVector(file, prefix + "attn_q_norm.weight", width: width, orPerHead: q)
             if ownsCache { try checkVector(file, prefix + "attn_k_norm.weight", width: qkNormIsFull ? kv : shape.headSize, orPerHead: kv) }
@@ -684,8 +767,12 @@ extension GGUFModelConfig {
         try check(file, prefix + "ffn_down_exps.bias", rows: count, columns: d, optional: true)
         if moe.sharedFeedForward > 0, file.has(prefix + "ffn_up_shexp.weight") {
             let shared = moe.sharedFeedForward
-            try check(file, prefix + "ffn_gate_shexp.weight", rows: shared, columns: d)
-            try check(file, prefix + "ffn_up_shexp.weight", rows: shared, columns: d)
+            if file.has(prefix + "ffn_gate_shexp.weight") {
+                try check(file, prefix + "ffn_gate_shexp.weight", rows: shared, columns: d)
+                try check(file, prefix + "ffn_up_shexp.weight", rows: shared, columns: d)
+            } else {
+                try check(file, prefix + "ffn_up_shexp.weight", rows: 2 * shared, columns: d)
+            }
             try check(file, prefix + "ffn_down_shexp.weight", rows: d, columns: shared)
         }
     }
@@ -744,6 +831,7 @@ extension GGUFModelConfig {
     func tensorNames(in file: GGUFFile) -> [String] {
         var names = ["token_embd.weight"]
         let optional = ["output_norm.weight", "output_norm.bias", "token_embd_norm.weight", "output.weight", "output.bias", "rope_freqs.weight",
+                        "rope_factors_short.weight", "rope_factors_long.weight",
                         "position_embd.weight", "per_layer_token_embd.weight", "per_layer_model_proj.weight",
                         "per_layer_proj_norm.weight", "nextn.pre_projection.weight", "nextn.post_projection.weight"]
         names.append(contentsOf: optional.filter { file.has($0) })
@@ -752,7 +840,7 @@ extension GGUFModelConfig {
             "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_qkv.weight",
             "attn_q.bias", "attn_k.bias", "attn_v.bias", "attn_qkv.bias", "attn_output.weight", "attn_output.bias",
             "attn_q_norm.weight", "attn_k_norm.weight", "post_attention_norm.weight",
-            "ffn_norm.weight", "ffn_norm.bias", "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight",
+            "ffn_norm.weight", "ffn_norm.bias", "attn_output_norm.weight", "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight",
             "ffn_gate.bias", "ffn_up.bias", "ffn_down.bias", "post_ffw_norm.weight",
             "inp_gate.weight", "proj.weight", "post_norm.weight", "layer_output_scale.weight",
             "shortconv.conv.weight", "shortconv.in_proj.weight", "shortconv.out_proj.weight",

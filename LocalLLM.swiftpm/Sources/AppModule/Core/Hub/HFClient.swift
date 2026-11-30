@@ -380,7 +380,7 @@ final class HFClient: @unchecked Sendable {
     /// Link: <https://...>; rel="next"
     static func nextLink(_ header: String) -> URL? {
         for part in header.components(separatedBy: ",") where part.contains("rel=\"next\"") {
-            guard let start = part.firstIndex(of: "<"), let end = part.firstIndex(of: ">"), start < end else { continue }
+            guard let start = part.firstIndex(of: Character("<")), let end = part.firstIndex(of: Character(">")), start < end else { continue }
             return URL(string: String(part[part.index(after: start)..<end]))
         }
         return nil

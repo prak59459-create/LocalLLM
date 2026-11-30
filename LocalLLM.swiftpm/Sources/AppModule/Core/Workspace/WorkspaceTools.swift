@@ -257,7 +257,7 @@ struct WorkspaceToolExecutor: Sendable {
                 if let detail { item.detail = detail }
                 if let title { item.title = title }
                 if let files {
-                    item.files = files.split(whereSeparator: { $0 == "," || $0 == "\n" })
+                    item.files = files.split(whereSeparator: { $0 == Character(",") || $0 == Character("\n") })
                         .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
                 }
             }

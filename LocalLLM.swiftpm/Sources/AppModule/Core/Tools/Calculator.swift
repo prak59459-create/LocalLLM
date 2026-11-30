@@ -52,19 +52,19 @@ enum Calculator {
             case 0xFF41...0xFF5A, 0xFF21...0xFF3A: output.unicodeScalars.append(Unicode.Scalar(scalar.value - 0xFEE0)!)
             default:
                 switch scalar {
-                case "＋": output += "+"
-                case "－", "−", "ー": output += "-"
-                case "＊", "×", "✕", "·": output += "*"
-                case "／", "÷": output += "/"
-                case "（": output += "("
-                case "）": output += ")"
-                case "．": output += "."
-                case "，", "、": output += ","
-                case "＾": output += "^"
-                case "％": output += "%"
-                case "！": output += "!"
-                case "π": output += " pi "
-                case "√": output += " sqrt "
+                case "＋".scalar: output += "+"
+                case "－".scalar, "−".scalar, "ー".scalar: output += "-"
+                case "＊".scalar, "×".scalar, "✕".scalar, "·".scalar: output += "*"
+                case "／".scalar, "÷".scalar: output += "/"
+                case "（".scalar: output += "("
+                case "）".scalar: output += ")"
+                case "．".scalar: output += "."
+                case "，".scalar, "、".scalar: output += ","
+                case "＾".scalar: output += "^"
+                case "％".scalar: output += "%"
+                case "！".scalar: output += "!"
+                case "π".scalar: output += " pi "
+                case "√".scalar: output += " sqrt "
                 default: output.unicodeScalars.append(scalar)
                 }
             }
@@ -78,18 +78,18 @@ enum Calculator {
         var index = 0
         while index < characters.count {
             let character = characters[index]
-            if character.isWhitespace || character == "=" || character == "_" {
+            if character.isWhitespace || character == Character("=") || character == Character("_") {
                 index += 1
                 continue
             }
-            if isDigit(character) || character == "." {
+            if isDigit(character) || character == Character(".") {
                 var end = index
                 var digits = ""
                 while end < characters.count {
                     let c = characters[end]
-                    if isDigit(c) || c == "." {
+                    if isDigit(c) || c == Character(".") {
                         digits.append(c)
-                    } else if c == ",", isThousands(characters, at: end) {
+                    } else if c == Character(","), isThousands(characters, at: end) {
                         // 1,234,567 の桁区切り
                     } else if startsExponent(characters, at: end) {
                         digits.append("e")
@@ -112,7 +112,7 @@ enum Calculator {
                 index = end
                 continue
             }
-            if character == "*", index + 1 < characters.count, characters[index + 1] == "*" {
+            if character == Character("*"), index + 1 < characters.count, characters[index + 1] == Character("*") {
                 tokens.append(.symbol("^"))
                 index += 2
                 continue
@@ -141,7 +141,7 @@ enum Calculator {
         guard comma + 3 < characters.count else { return false }
         for offset in 1...3 where !isDigit(characters[comma + offset]) { return false }
         let after = comma + 4
-        return after >= characters.count || !(isDigit(characters[after]) || characters[after] == ".")
+        return after >= characters.count || !(isDigit(characters[after]) || characters[after] == Character("."))
     }
 
     // MARK: - 構文

@@ -36,7 +36,7 @@ enum TokByteLevel {
             scalars.append(256 + extra)
             extra += 1
         }
-        var table = [Unicode.Scalar](repeating: " ", count: 256)
+        var table = [Unicode.Scalar](repeating: " ".scalar, count: 256)
         for (byte, scalar) in zip(bytes, scalars) {
             table[byte] = Unicode.Scalar(UInt32(scalar))!
         }
@@ -73,21 +73,21 @@ enum TokRegex {
         var iterator = Array(pattern.unicodeScalars)[...]
         while let scalar = iterator.first {
             iterator = iterator.dropFirst()
-            if scalar == "\\", let next = iterator.first {
+            if scalar == "\\".scalar, let next = iterator.first {
                 iterator = iterator.dropFirst()
                 switch next {
-                case "s":
+                case "s".scalar:
                     result += inClass > 0 ? whitespace : "[" + whitespace + "]"
-                case "S":
+                case "S".scalar:
                     result += inClass > 0 ? "[^" + whitespace + "]" : "[^" + whitespace + "]"
                 default:
-                    result.unicodeScalars.append("\\")
+                    result.unicodeScalars.append("\\".scalar)
                     result.unicodeScalars.append(next)
                 }
                 continue
             }
-            if scalar == "[" { inClass += 1 }
-            if scalar == "]" && inClass > 0 { inClass -= 1 }
+            if scalar == "[".scalar { inClass += 1 }
+            if scalar == "]".scalar && inClass > 0 { inClass -= 1 }
             result.unicodeScalars.append(scalar)
         }
         return result

@@ -270,7 +270,7 @@ indirect enum TokDecoder {
         switch type {
         case "ByteLevel": return .byteLevel
         case "Metaspace":
-            let replacement = (object["replacement"] as? String ?? "▁").unicodeScalars.first ?? "▁"
+            let replacement = (object["replacement"] as? String ?? "▁").unicodeScalars.first ?? "▁".scalar
             var scheme = object["prepend_scheme"] as? String
             if scheme == nil { scheme = (object["add_prefix_space"] as? Bool ?? true) ? "always" : "never" }
             return .metaspace(replacement: replacement, prependScheme: scheme ?? "always")
@@ -279,7 +279,7 @@ indirect enum TokDecoder {
         case "ByteFallback": return .byteFallback
         case "Fuse": return .fuse
         case "Strip":
-            let content = (object["content"] as? String ?? " ").unicodeScalars.first ?? " "
+            let content = (object["content"] as? String ?? " ").unicodeScalars.first ?? " ".scalar
             return .strip(content: content, start: object["start"] as? Int ?? 0, stop: object["stop"] as? Int ?? 0)
         case "WordPiece":
             return .wordPiece(prefix: object["prefix"] as? String ?? "##")
@@ -320,7 +320,7 @@ indirect enum TokDecoder {
                 for scalar in token.unicodeScalars {
                     if scalar == replacement {
                         if index == 0 && scheme != "never" { continue }
-                        view.append(" ")
+                        view.append(" ".scalar)
                     } else {
                         view.append(scalar)
                     }
@@ -381,8 +381,8 @@ indirect enum TokDecoder {
     /// "<0xE3>" のようなバイトのトークンなら、その値を返す。
     static func fallbackByte(_ token: String) -> UInt8? {
         let utf8 = Array(token.utf8)
-        guard utf8.count == 6, utf8[0] == UInt8(ascii: "<"), utf8[1] == UInt8(ascii: "0"), utf8[2] == UInt8(ascii: "x"),
-              utf8[5] == UInt8(ascii: ">") else { return nil }
+        guard utf8.count == 6, utf8[0] == ASCIIByte.lessThan, utf8[1] == ASCIIByte.digit0, utf8[2] == ASCIIByte.lowerX,
+              utf8[5] == ASCIIByte.greaterThan else { return nil }
         let hex = String(decoding: utf8[3...4], as: UTF8.self)
         return UInt8(hex, radix: 16)
     }

@@ -16,7 +16,7 @@ enum PackageManifest {
             searchStart = found.upperBound
             if found.lowerBound > text.startIndex {
                 let previous: Character = text[text.index(before: found.lowerBound)]
-                if previous.isLetter || previous.isNumber || previous == "_" { continue }
+                if previous.isLetter || previous.isNumber || previous == Character("_") { continue }
             }
             if isInComment(found.lowerBound, in: text) { continue }
             return expression(startingAfter: found.upperBound, in: text)
@@ -72,14 +72,14 @@ enum PackageManifest {
 
     /// 行の中で `//` より後ろか
     private static func isInComment(_ index: String.Index, in text: String) -> Bool {
-        let lineStart = text[..<index].lastIndex(of: "\n").map { text.index(after: $0) } ?? text.startIndex
+        let lineStart = text[..<index].lastIndex(of: Character("\n")).map { text.index(after: $0) } ?? text.startIndex
         return text[lineStart..<index].contains("//")
     }
 
     /// `:` の後ろから、カンマか閉じかっこ（入れ子の外）までの式の範囲
     private static func expression(startingAfter start: String.Index, in text: String) -> Range<String.Index>? {
         var index = start
-        while index < text.endIndex, text[index] == " " || text[index] == "\t" { index = text.index(after: index) }
+        while index < text.endIndex, text[index] == Character(" ") || text[index] == Character("\t") { index = text.index(after: index) }
         let valueStart = index
         var depth = 0
         var inString = false
@@ -87,25 +87,25 @@ enum PackageManifest {
         while index < text.endIndex {
             let character = text[index]
             if inString {
-                if character == "\\" {
+                if character == Character("\\") {
                     index = text.index(after: index)
                     if index < text.endIndex { lastNonSpace = index; index = text.index(after: index) }
                     continue
                 }
-                if character == "\"" { inString = false }
+                if character == Character("\"") { inString = false }
                 lastNonSpace = index
             } else {
                 switch character {
-                case "\"":
+                case Character("\""):
                     inString = true
-                case "(", "[", "{":
+                case Character("("), Character("["), Character("{"):
                     depth += 1
-                case ")", "]", "}":
+                case Character(")"), Character("]"), Character("}"):
                     if depth == 0 { return range(valueStart, lastNonSpace, in: text) }
                     depth -= 1
-                case ",":
+                case Character(","):
                     if depth == 0 { return range(valueStart, lastNonSpace, in: text) }
-                case "\n":
+                case Character("\n"):
                     if depth == 0, lastNonSpace != nil { return range(valueStart, lastNonSpace, in: text) }
                 default:
                     break

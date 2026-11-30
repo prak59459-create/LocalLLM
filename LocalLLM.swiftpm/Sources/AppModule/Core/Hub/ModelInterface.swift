@@ -202,7 +202,7 @@ struct CoreMLMetadata: Hashable, Sendable {
         var numbers: [Int] = []
         var current = ""
         for character in text {
-            if character.isNumber || (character == "-" && current.isEmpty) {
+            if character.isNumber || (character == Character("-") && current.isEmpty) {
                 current.append(character)
             } else if !current.isEmpty {
                 if let number = Int(current) { numbers.append(number) }

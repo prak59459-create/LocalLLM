@@ -201,15 +201,15 @@ indirect enum JinjaValue {
     /// Python の repr(str)
     static func reprString(_ text: String) -> String {
         let useDouble = text.contains("'") && !text.contains("\"")
-        let quote: Character = useDouble ? "\"" : "'"
+        let quote: Character = useDouble ? Character("\"") : Character("'")
         var result = String(quote)
         for scalar in text.unicodeScalars {
             switch scalar {
-            case "\\": result += "\\\\"
-            case "\n": result += "\\n"
-            case "\r": result += "\\r"
-            case "\t": result += "\\t"
-            case "'" where !useDouble: result += "\\'"
+            case "\\".scalar: result += "\\\\"
+            case "\n".scalar: result += "\\n"
+            case "\r".scalar: result += "\\r"
+            case "\t".scalar: result += "\\t"
+            case "'".scalar where !useDouble: result += "\\'"
             default:
                 if scalar.value < 0x20 || scalar.value == 0x7F {
                     result += String(format: "\\x%02x", scalar.value)
@@ -261,13 +261,13 @@ indirect enum JinjaValue {
         var result = "\""
         for scalar in text.unicodeScalars {
             switch scalar {
-            case "\"": result += "\\\""
-            case "\\": result += "\\\\"
-            case "\n": result += "\\n"
-            case "\r": result += "\\r"
-            case "\t": result += "\\t"
-            case "\u{08}": result += "\\b"
-            case "\u{0C}": result += "\\f"
+            case "\"".scalar: result += "\\\""
+            case "\\".scalar: result += "\\\\"
+            case "\n".scalar: result += "\\n"
+            case "\r".scalar: result += "\\r"
+            case "\t".scalar: result += "\\t"
+            case "\u{08}".scalar: result += "\\b"
+            case "\u{0C}".scalar: result += "\\f"
             default:
                 if scalar.value < 0x20 || (ensureASCII && scalar.value > 0x7E) {
                     if scalar.value > 0xFFFF {

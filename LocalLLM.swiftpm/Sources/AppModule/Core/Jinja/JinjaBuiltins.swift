@@ -61,27 +61,27 @@ enum JinjaBuiltins {
         var iterator = Array(format.unicodeScalars)[...]
         while let scalar = iterator.first {
             iterator = iterator.dropFirst()
-            guard scalar == "%", let code = iterator.first else {
+            guard scalar == "%".scalar, let code = iterator.first else {
                 result.unicodeScalars.append(scalar)
                 continue
             }
             iterator = iterator.dropFirst()
             switch code {
-            case "d": result += two(c.day ?? 1)
-            case "m": result += two(c.month ?? 1)
-            case "Y": result += String(c.year ?? 1970)
-            case "y": result += two((c.year ?? 1970) % 100)
-            case "b": result += String(months[month].prefix(3))
-            case "B": result += months[month]
-            case "a": result += String(weekdays[weekday].prefix(3))
-            case "A": result += weekdays[weekday]
-            case "H": result += two(hour)
-            case "I": result += two(hour % 12 == 0 ? 12 : hour % 12)
-            case "p": result += hour < 12 ? "AM" : "PM"
-            case "M": result += two(c.minute ?? 0)
-            case "S": result += two(c.second ?? 0)
-            case "j": result += String(format: "%03d", calendar.ordinality(of: .day, in: .year, for: date) ?? 1)
-            case "%": result += "%"
+            case "d".scalar: result += two(c.day ?? 1)
+            case "m".scalar: result += two(c.month ?? 1)
+            case "Y".scalar: result += String(c.year ?? 1970)
+            case "y".scalar: result += two((c.year ?? 1970) % 100)
+            case "b".scalar: result += String(months[month].prefix(3))
+            case "B".scalar: result += months[month]
+            case "a".scalar: result += String(weekdays[weekday].prefix(3))
+            case "A".scalar: result += weekdays[weekday]
+            case "H".scalar: result += two(hour)
+            case "I".scalar: result += two(hour % 12 == 0 ? 12 : hour % 12)
+            case "p".scalar: result += hour < 12 ? "AM" : "PM"
+            case "M".scalar: result += two(c.minute ?? 0)
+            case "S".scalar: result += two(c.second ?? 0)
+            case "j".scalar: result += String(format: "%03d", calendar.ordinality(of: .day, in: .year, for: date) ?? 1)
+            case "%".scalar: result += "%"
             default:
                 result += "%"
                 result.unicodeScalars.append(code)
@@ -231,17 +231,17 @@ enum JinjaBuiltins {
         var iterator = Array(format.unicodeScalars)[...]
         while let scalar = iterator.first {
             iterator = iterator.dropFirst()
-            guard scalar == "%", let code = iterator.first else {
+            guard scalar == "%".scalar, let code = iterator.first else {
                 result.unicodeScalars.append(scalar)
                 continue
             }
             iterator = iterator.dropFirst()
-            if code == "%" { result += "%"; continue }
+            if code == "%".scalar { result += "%"; continue }
             guard !values.isEmpty else { throw JinjaError.runtime("not enough arguments for format string") }
             let item = values.removeFirst()
             switch code {
-            case "d", "i": result += String(Int(item.numericValue ?? 0))
-            case "r": result += item.pythonRepr
+            case "d".scalar, "i".scalar: result += String(Int(item.numericValue ?? 0))
+            case "r".scalar: result += item.pythonRepr
             default: result += item.pythonStr
             }
         }
@@ -505,10 +505,10 @@ enum JinjaBuiltins {
             var iterator = Array(text.unicodeScalars)[...]
             while let scalar = iterator.first {
                 iterator = iterator.dropFirst()
-                if scalar == "{" {
-                    if iterator.first == "{" { iterator = iterator.dropFirst(); result += "{"; continue }
+                if scalar == "{".scalar {
+                    if iterator.first == "{".scalar { iterator = iterator.dropFirst(); result += "{"; continue }
                     var field = ""
-                    while let next = iterator.first, next != "}" { field.unicodeScalars.append(next); iterator = iterator.dropFirst() }
+                    while let next = iterator.first, next != "}".scalar { field.unicodeScalars.append(next); iterator = iterator.dropFirst() }
                     iterator = iterator.dropFirst()
                     if let index = Int(field), index < args.count {
                         result += args[index].pythonStr
@@ -518,7 +518,7 @@ enum JinjaBuiltins {
                     } else if let value = kwargs.first(where: { $0.0 == field })?.1 {
                         result += value.pythonStr
                     }
-                } else if scalar == "}" && iterator.first == "}" {
+                } else if scalar == "}".scalar && iterator.first == "}".scalar {
                     iterator = iterator.dropFirst()
                     result += "}"
                 } else {

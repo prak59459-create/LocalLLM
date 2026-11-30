@@ -357,10 +357,10 @@ enum HTMLText {
         guard text.contains("&") else { return text }
         var output = ""
         var rest = Substring(text)
-        while let amp = rest.firstIndex(of: "&") {
+        while let amp = rest.firstIndex(of: Character("&")) {
             output += rest[..<amp]
             let after = rest[rest.index(after: amp)...]
-            if let semicolon = after.firstIndex(of: ";"), after.distance(from: after.startIndex, to: semicolon) <= 10,
+            if let semicolon = after.firstIndex(of: Character(";")), after.distance(from: after.startIndex, to: semicolon) <= 10,
                let decoded = decodeEntity(String(after[..<semicolon])) {
                 output += decoded
                 rest = after[after.index(after: semicolon)...]

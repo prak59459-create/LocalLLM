@@ -177,7 +177,7 @@ enum GGUFTokenizer {
         // "a b" を、2 文字目より後ろの最初の空白で分ける（llama.cpp の word.find(' ', 1) と同じ）
         let merges: [[String]] = (file.metadata["tokenizer.ggml.merges"]?.stringArray ?? []).compactMap { merge in
             let scalars = Array(merge.unicodeScalars)
-            guard scalars.count > 2, let space = scalars[1...].firstIndex(of: " ") else { return nil }
+            guard scalars.count > 2, let space = scalars[1...].firstIndex(of: " ".scalar) else { return nil }
             var left = String.UnicodeScalarView(), right = String.UnicodeScalarView()
             left.append(contentsOf: scalars[..<space])
             right.append(contentsOf: scalars[(space + 1)...])

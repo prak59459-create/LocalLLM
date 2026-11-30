@@ -84,7 +84,7 @@ enum CodeReply {
             line = String(line.dropFirst())
             slashed = true
         }
-        let parts = line.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+        let parts = line.split(whereSeparator: { $0 == Character(" ") || $0 == Character("\t") }).map(String.init)
         guard var head = parts.first else { return nil }
         if head.hasSuffix(":") { head = String(head.dropLast()) }
         guard slashed || head == head.uppercased(), let kind = commandAliases[head.uppercased()] else { return nil }
@@ -178,7 +178,7 @@ enum CodeReply {
                 index += 1
                 continue
             }
-            let info = String(line.drop { $0 == "`" }).trimmingCharacters(in: .whitespaces)
+            let info = String(line.drop { $0 == Character("`") }).trimmingCharacters(in: .whitespaces)
             var body: [String] = []
             var end = index + 1
             while end < lines.count, !isClosingFence(lines[end]) {
@@ -217,7 +217,7 @@ enum CodeReply {
 
     private static func isClosingFence(_ line: String) -> Bool {
         let trimmed = line.trimmingCharacters(in: .whitespaces)
-        return trimmed.hasPrefix("```") && trimmed.allSatisfy { $0 == "`" }
+        return trimmed.hasPrefix("```") && trimmed.allSatisfy { $0 == Character("`") }
     }
 
     private static func resolve(_ block: Block, knownFiles: [String], openFile: String?) -> Resolution {
@@ -251,12 +251,12 @@ enum CodeReply {
         var path: String?
         if let range = text.range(of: #"(?:title|file|filename|path)\s*=\s*"([^"]+)""#, options: .regularExpression) {
             let match = String(text[range])
-            if let quote = match.firstIndex(of: "\"") {
+            if let quote = match.firstIndex(of: Character("\"")) {
                 path = String(match[match.index(after: quote)...].dropLast())
             }
             text.removeSubrange(range)
         }
-        let parts = text.split(whereSeparator: { $0 == " " || $0 == ":" || $0 == "\t" }).map(String.init)
+        let parts = text.split(whereSeparator: { $0 == Character(" ") || $0 == Character(":") || $0 == Character("\t") }).map(String.init)
         var language: String?
         for part in parts {
             if path == nil, looksLikePath(part) {
@@ -326,7 +326,7 @@ enum CodeReply {
     }
 
     static func fileExtension(_ path: String) -> String {
-        guard let dot = path.lastIndex(of: "."), dot != path.startIndex else { return "" }
+        guard let dot = path.lastIndex(of: Character(".")), dot != path.startIndex else { return "" }
         return String(path[path.index(after: dot)...]).lowercased()
     }
 

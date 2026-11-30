@@ -224,7 +224,7 @@ enum KnowledgePromptBuilder {
         var longest = 0
         var current = 0
         for character in text {
-            if character == "`" {
+            if character == Character("`") {
                 current += 1
                 longest = max(longest, current)
             } else {

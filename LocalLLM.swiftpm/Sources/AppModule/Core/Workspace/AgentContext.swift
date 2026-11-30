@@ -72,7 +72,7 @@ enum AgentContext {
     static func shorten(_ text: String, to limit: Int, oldResult: Bool) -> String {
         guard text.count > limit else { return text }
         var head = String(text.prefix(max(0, limit)))
-        if let newline = head.lastIndex(of: "\n"), head.distance(from: head.startIndex, to: newline) > limit / 2 {
+        if let newline = head.lastIndex(of: Character("\n")), head.distance(from: head.startIndex, to: newline) > limit / 2 {
             head = String(head[..<newline])
         }
         let omitted = text.count - head.count

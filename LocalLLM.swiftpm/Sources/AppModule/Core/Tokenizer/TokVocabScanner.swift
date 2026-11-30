@@ -27,15 +27,15 @@ enum TokVocabScanner {
 
         mutating func findModelVocab() -> [([UInt8], Int)]? {
             skipWhitespace()
-            guard peek() == UInt8(ascii: "{") else { return nil }
+            guard peek() == ASCIIByte.leftBrace else { return nil }
             index += 1
             // 一番外側のオブジェクトから "model" を探す
             while true {
                 skipWhitespace()
-                if peek() == UInt8(ascii: "}") { return nil }
+                if peek() == ASCIIByte.rightBrace { return nil }
                 guard let key = readString() else { return nil }
                 skipWhitespace()
-                guard peek() == UInt8(ascii: ":") else { return nil }
+                guard peek() == ASCIIByte.colon else { return nil }
                 index += 1
                 skipWhitespace()
                 if key == Array("model".utf8) {
@@ -43,19 +43,19 @@ enum TokVocabScanner {
                 }
                 guard skipValue() else { return nil }
                 skipWhitespace()
-                if peek() == UInt8(ascii: ",") { index += 1 } else { return nil }
+                if peek() == ASCIIByte.comma { index += 1 } else { return nil }
             }
         }
 
         mutating func findVocab() -> [([UInt8], Int)]? {
-            guard peek() == UInt8(ascii: "{") else { return nil }
+            guard peek() == ASCIIByte.leftBrace else { return nil }
             index += 1
             while true {
                 skipWhitespace()
-                if peek() == UInt8(ascii: "}") { return nil }
+                if peek() == ASCIIByte.rightBrace { return nil }
                 guard let key = readString() else { return nil }
                 skipWhitespace()
-                guard peek() == UInt8(ascii: ":") else { return nil }
+                guard peek() == ASCIIByte.colon else { return nil }
                 index += 1
                 skipWhitespace()
                 if key == Array("vocab".utf8) {
@@ -63,30 +63,30 @@ enum TokVocabScanner {
                 }
                 guard skipValue() else { return nil }
                 skipWhitespace()
-                if peek() == UInt8(ascii: ",") { index += 1 } else { return nil }
+                if peek() == ASCIIByte.comma { index += 1 } else { return nil }
             }
         }
 
         mutating func readVocabObject() -> [([UInt8], Int)]? {
-            guard peek() == UInt8(ascii: "{") else { return nil }
+            guard peek() == ASCIIByte.leftBrace else { return nil }
             index += 1
             var entries: [([UInt8], Int)] = []
             skipWhitespace()
-            if peek() == UInt8(ascii: "}") { return entries }
+            if peek() == ASCIIByte.rightBrace { return entries }
             while true {
                 skipWhitespace()
                 guard let key = readString() else { return nil }
                 skipWhitespace()
-                guard peek() == UInt8(ascii: ":") else { return nil }
+                guard peek() == ASCIIByte.colon else { return nil }
                 index += 1
                 skipWhitespace()
                 guard let number = readInteger() else { return nil }
                 entries.append((key, number))
                 skipWhitespace()
                 let next = peek()
-                if next == UInt8(ascii: ",") {
+                if next == ASCIIByte.comma {
                     index += 1
-                } else if next == UInt8(ascii: "}") {
+                } else if next == ASCIIByte.rightBrace {
                     index += 1
                     return entries
                 } else {
@@ -110,7 +110,7 @@ enum TokVocabScanner {
 
         mutating func readInteger() -> Int? {
             var negative = false
-            if peek() == UInt8(ascii: "-") {
+            if peek() == ASCIIByte.minus {
                 negative = true
                 index += 1
             }
@@ -129,14 +129,14 @@ enum TokVocabScanner {
 
         /// 文字列を読んで、エスケープを戻した UTF-8 バイト列を返す。
         mutating func readString() -> [UInt8]? {
-            guard peek() == UInt8(ascii: "\"") else { return nil }
+            guard peek() == ASCIIByte.quote else { return nil }
             index += 1
             var result: [UInt8] = []
             while index < count {
                 let byte = bytes[index]
                 index += 1
-                if byte == UInt8(ascii: "\"") { return result }
-                if byte != UInt8(ascii: "\\") {
+                if byte == ASCIIByte.quote { return result }
+                if byte != ASCIIByte.backslash {
                     result.append(byte)
                     continue
                 }
@@ -144,19 +144,19 @@ enum TokVocabScanner {
                 let escape = bytes[index]
                 index += 1
                 switch escape {
-                case UInt8(ascii: "\""): result.append(UInt8(ascii: "\""))
-                case UInt8(ascii: "\\"): result.append(UInt8(ascii: "\\"))
-                case UInt8(ascii: "/"): result.append(UInt8(ascii: "/"))
-                case UInt8(ascii: "b"): result.append(0x08)
-                case UInt8(ascii: "f"): result.append(0x0C)
-                case UInt8(ascii: "n"): result.append(0x0A)
-                case UInt8(ascii: "r"): result.append(0x0D)
-                case UInt8(ascii: "t"): result.append(0x09)
-                case UInt8(ascii: "u"):
+                case ASCIIByte.quote: result.append(ASCIIByte.quote)
+                case ASCIIByte.backslash: result.append(ASCIIByte.backslash)
+                case ASCIIByte.slash: result.append(ASCIIByte.slash)
+                case ASCIIByte.lowerB: result.append(0x08)
+                case ASCIIByte.lowerF: result.append(0x0C)
+                case ASCIIByte.lowerN: result.append(0x0A)
+                case ASCIIByte.lowerR: result.append(0x0D)
+                case ASCIIByte.lowerT: result.append(0x09)
+                case ASCIIByte.lowerU:
                     guard var code = readHex4() else { return nil }
                     // サロゲートペア
                     if (0xD800...0xDBFF).contains(code), index + 1 < count,
-                       bytes[index] == UInt8(ascii: "\\"), bytes[index + 1] == UInt8(ascii: "u") {
+                       bytes[index] == ASCIIByte.backslash, bytes[index + 1] == ASCIIByte.lowerU {
                         let saved = index
                         index += 2
                         if let low = readHex4(), (0xDC00...0xDFFF).contains(low) {
@@ -165,7 +165,7 @@ enum TokVocabScanner {
                             index = saved
                         }
                     }
-                    let scalar = Unicode.Scalar(code) ?? "\u{FFFD}"
+                    let scalar = Unicode.Scalar(code) ?? "\u{FFFD}".scalar
                     UTF8.encode(scalar) { result.append($0) }
                 default:
                     return nil
@@ -196,20 +196,20 @@ enum TokVocabScanner {
         mutating func skipValue() -> Bool {
             guard let first = peek() else { return false }
             switch first {
-            case UInt8(ascii: "\""):
+            case ASCIIByte.quote:
                 return skipString()
-            case UInt8(ascii: "{"), UInt8(ascii: "["):
+            case ASCIIByte.leftBrace, ASCIIByte.leftBracket:
                 var depth = 0
                 while index < count {
                     let byte = bytes[index]
-                    if byte == UInt8(ascii: "\"") {
+                    if byte == ASCIIByte.quote {
                         guard skipString() else { return false }
                         continue
                     }
                     index += 1
-                    if byte == UInt8(ascii: "{") || byte == UInt8(ascii: "[") {
+                    if byte == ASCIIByte.leftBrace || byte == ASCIIByte.leftBracket {
                         depth += 1
-                    } else if byte == UInt8(ascii: "}") || byte == UInt8(ascii: "]") {
+                    } else if byte == ASCIIByte.rightBrace || byte == ASCIIByte.rightBracket {
                         depth -= 1
                         if depth == 0 { return true }
                     }
@@ -219,7 +219,7 @@ enum TokVocabScanner {
                 // 数値・true / false / null
                 while index < count {
                     let byte = bytes[index]
-                    if byte == UInt8(ascii: ",") || byte == UInt8(ascii: "}") || byte == UInt8(ascii: "]")
+                    if byte == ASCIIByte.comma || byte == ASCIIByte.rightBrace || byte == ASCIIByte.rightBracket
                         || byte == 0x20 || byte == 0x0A || byte == 0x0D || byte == 0x09 { break }
                     index += 1
                 }
@@ -232,9 +232,9 @@ enum TokVocabScanner {
             while index < count {
                 let byte = bytes[index]
                 index += 1
-                if byte == UInt8(ascii: "\\") {
+                if byte == ASCIIByte.backslash {
                     index += 1
-                } else if byte == UInt8(ascii: "\"") {
+                } else if byte == ASCIIByte.quote {
                     return true
                 }
             }

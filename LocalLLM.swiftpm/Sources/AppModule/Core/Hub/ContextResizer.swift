@@ -228,7 +228,7 @@ enum ContextResizer {
                 guard ropeRedirects.keys.contains(where: { line.contains("x = \($0))") || line.contains("x = \($0),") }),
                       let range = line.range(of: "indices = ") else { continue }
                 let rest = line[range.upperBound...]
-                let name = rest.prefix { $0.isLetter || $0.isNumber || $0 == "_" }
+                let name = rest.prefix { $0.isLetter || $0.isNumber || $0 == Character("_") }
                 if !name.isEmpty { castsToWiden.insert(String(name)) }
             }
         }
@@ -304,10 +304,10 @@ enum ContextResizer {
                 }
                 if let dtypeRange = line.range(of: "cast(dtype = ") {
                     let rest = line[dtypeRange.upperBound...]
-                    let dtypeVar = String(rest.prefix { $0.isLetter || $0.isNumber || $0 == "_" })
+                    let dtypeVar = String(rest.prefix { $0.isLetter || $0.isNumber || $0 == Character("_") })
                     let newVar = dtypeVar + "_ctx_int32"
                     line = line.replacingOccurrences(of: "cast(dtype = \(dtypeVar),", with: "cast(dtype = \(newVar),")
-                    let indent = String(line.prefix { $0 == " " })
+                    let indent = String(line.prefix { $0 == Character(" ") })
                     lines.insert("\(indent)string \(newVar) = const()[name = string(\"\(newVar)\"), val = string(\"int32\")];", at: index)
                     index += 1
                     count += 1

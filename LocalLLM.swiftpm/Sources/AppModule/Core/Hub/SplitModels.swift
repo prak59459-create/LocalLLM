@@ -14,7 +14,7 @@ indirect enum SimpleYAML: Hashable, Sendable {
         var lines: [(indent: Int, text: String)] = []
         var blockIndent: Int?
         for raw in text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n") {
-            let indent = raw.prefix { $0 == " " }.count
+            let indent = raw.prefix { $0 == Character(" ") }.count
             let trimmed = raw.trimmingCharacters(in: .whitespaces)
             if let block = blockIndent {
                 if trimmed.isEmpty || indent > block { continue }
@@ -46,7 +46,7 @@ indirect enum SimpleYAML: Hashable, Sendable {
         while index < lines.count, lines[index].indent == indent {
             let line = lines[index].text
             index += 1
-            guard let colon = line.firstIndex(of: ":") else { continue }
+            guard let colon = line.firstIndex(of: Character(":")) else { continue }
             let key = unquote(String(line[..<colon]).trimmingCharacters(in: .whitespaces))
             let rest = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
             if rest.isEmpty {
@@ -76,7 +76,7 @@ indirect enum SimpleYAML: Hashable, Sendable {
     }
 
     private static func stripComment(_ value: String) -> String {
-        if let quote = value.first, quote == "\"" || quote == "'" {
+        if let quote = value.first, quote == Character("\"") || quote == Character("'") {
             // 引用符の中の # はコメントではない
             if let close = value.dropFirst().firstIndex(of: quote) { return String(value[...close]) }
             return value
@@ -87,7 +87,7 @@ indirect enum SimpleYAML: Hashable, Sendable {
 
     private static func unquote(_ value: String) -> String {
         if value.count >= 2, let first = value.first, let last = value.last,
-           (first == "\"" && last == "\"") || (first == "'" && last == "'") {
+           (first == Character("\"") && last == Character("\"")) || (first == Character("'") && last == Character("'")) {
             return String(value.dropFirst().dropLast())
         }
         return value
@@ -413,7 +413,7 @@ struct ZipArchive {
     /// 安全な相対パス（.. や絶対パスを含まない）か
     static func isSafe(_ path: String) -> Bool {
         if path.hasPrefix("/") || path.hasPrefix("\\") { return false }
-        let parts = path.split(whereSeparator: { $0 == "/" || $0 == "\\" })
+        let parts = path.split(whereSeparator: { $0 == Character("/") || $0 == Character("\\") })
         return !parts.contains("..")
     }
 

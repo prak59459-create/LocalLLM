@@ -131,11 +131,11 @@ enum MarkdownParser {
     private static func parseHeading(_ line: String) -> MarkdownBlock? {
         var level = 0
         for character in line {
-            if character == "#" { level += 1 } else { break }
+            if character == Character("#") { level += 1 } else { break }
         }
         guard (1...6).contains(level) else { return nil }
         let rest = line.dropFirst(level)
-        guard rest.first == " " else { return nil }
+        guard rest.first == Character(" ") else { return nil }
         return .heading(level: level, text: rest.trimmingCharacters(in: .whitespaces))
     }
 
@@ -146,7 +146,7 @@ enum MarkdownParser {
     }
 
     private static func parseListItem(_ line: String) -> MarkdownBlock? {
-        let indentCount = line.prefix { $0 == " " || $0 == "\t" }.count
+        let indentCount = line.prefix { $0 == Character(" ") || $0 == Character("\t") }.count
         let body = line.dropFirst(indentCount)
         let indent = indentCount / 2
         for marker in ["- ", "* ", "+ ", "・"] where body.hasPrefix(marker) {
@@ -157,7 +157,7 @@ enum MarkdownParser {
         let digits = body.prefix { $0.isASCII && $0.isNumber }
         if !digits.isEmpty, digits.count <= 3 {
             let after = body.dropFirst(digits.count)
-            if let punct = after.first, punct == "." || punct == ")", after.dropFirst().first == " " {
+            if let punct = after.first, punct == Character(".") || punct == Character(")"), after.dropFirst().first == Character(" ") {
                 let text = after.dropFirst(2).trimmingCharacters(in: .whitespaces)
                 return .listItem(marker: "\(digits).", text: text, indent: indent)
             }

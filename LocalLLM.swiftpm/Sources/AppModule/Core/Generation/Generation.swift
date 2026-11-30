@@ -341,7 +341,7 @@ final class StreamingDetokenizer {
         let current = tokenizer.decode(Array(tokens[prefixOffset...]), skipSpecialTokens: skipSpecialTokens)
         let previousScalars = Array(previous.unicodeScalars)
         let currentScalars = Array(current.unicodeScalars)
-        guard currentScalars.count > previousScalars.count, currentScalars.last != "\u{FFFD}" else {
+        guard currentScalars.count > previousScalars.count, currentScalars.last != "\u{FFFD}".scalar else {
             return ""
         }
         // 共通部分の後ろだけを出す（通常は previous がそのまま先頭に含まれる）

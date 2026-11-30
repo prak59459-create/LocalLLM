@@ -155,11 +155,11 @@ indirect enum JSONValue: Hashable, Sendable {
         output += "\""
         for scalar in value.unicodeScalars {
             switch scalar {
-            case "\"": output += "\\\""
-            case "\\": output += "\\\\"
-            case "\n": output += "\\n"
-            case "\r": output += "\\r"
-            case "\t": output += "\\t"
+            case "\"".scalar: output += "\\\""
+            case "\\".scalar: output += "\\\\"
+            case "\n".scalar: output += "\\n"
+            case "\r".scalar: output += "\\r"
+            case "\t".scalar: output += "\\t"
             default:
                 if scalar.value < 0x20 {
                     output += String(format: "\\u%04x", scalar.value)
@@ -240,7 +240,7 @@ indirect enum JSONValue: Hashable, Sendable {
         let scalars = Array(text.unicodeScalars)
         var start = 0
         while start < scalars.count {
-            if scalars[start] == "{" || scalars[start] == "[" {
+            if scalars[start] == "{".scalar || scalars[start] == "[".scalar {
                 var parser = JSONParser(scalars, lenient: true)
                 parser.position = start
                 if let value = try? parser.parseValue(), value.isNonEmptyContainer {
@@ -293,10 +293,10 @@ private struct JSONParser {
     mutating func skipWhitespace() {
         while position < scalars.count {
             let c = scalars[position]
-            if c == " " || c == "\n" || c == "\r" || c == "\t" {
+            if c == " ".scalar || c == "\n".scalar || c == "\r".scalar || c == "\t".scalar {
                 position += 1
-            } else if lenient && c == "/" && position + 1 < scalars.count && scalars[position + 1] == "/" {
-                while position < scalars.count && scalars[position] != "\n" { position += 1 }
+            } else if lenient && c == "/".scalar && position + 1 < scalars.count && scalars[position + 1] == "/".scalar {
+                while position < scalars.count && scalars[position] != "\n".scalar { position += 1 }
             } else {
                 return
             }
@@ -312,11 +312,11 @@ private struct JSONParser {
         guard position < scalars.count else { throw fail("unexpected end") }
         let c = scalars[position]
         switch c {
-        case "{": return try parseObject()
-        case "[": return try parseArray()
-        case "\"": return .string(try parseString(quote: "\""))
-        case "'" where lenient: return .string(try parseString(quote: "'"))
-        case "-", "0"..."9": return try parseNumber()
+        case "{".scalar: return try parseObject()
+        case "[".scalar: return try parseArray()
+        case "\"".scalar: return .string(try parseString(quote: "\"".scalar))
+        case "'".scalar where lenient: return .string(try parseString(quote: "'".scalar))
+        case "-".scalar, "0".scalar..."9".scalar: return try parseNumber()
         default:
             if let word = parseWord() {
                 switch word {
@@ -338,7 +338,7 @@ private struct JSONParser {
         let start = position
         while position < scalars.count {
             let c = scalars[position]
-            if c.properties.isAlphabetic || ("0"..."9").contains(c) || c == "_" || c == "-" || c == "." {
+            if c.properties.isAlphabetic || ("0".scalar..."9".scalar).contains(c) || c == "_".scalar || c == "-".scalar || c == ".".scalar {
                 position += 1
             } else {
                 break
@@ -360,23 +360,23 @@ private struct JSONParser {
                 if lenient { return .object(pairs) }
                 throw fail("unterminated object")
             }
-            if scalars[position] == "}" {
+            if scalars[position] == "}".scalar {
                 if afterComma && !lenient { throw fail("trailing comma") }
                 position += 1
                 return .object(pairs)
             }
             let key: String
-            if scalars[position] == "\"" {
-                key = try parseString(quote: "\"")
-            } else if lenient && scalars[position] == "'" {
-                key = try parseString(quote: "'")
+            if scalars[position] == "\"".scalar {
+                key = try parseString(quote: "\"".scalar)
+            } else if lenient && scalars[position] == "'".scalar {
+                key = try parseString(quote: "'".scalar)
             } else if lenient, let word = parseWord() {
                 key = word
             } else {
                 throw fail("expected key")
             }
             skipWhitespace()
-            guard position < scalars.count, scalars[position] == ":" else { throw fail("expected ':'") }
+            guard position < scalars.count, scalars[position] == ":".scalar else { throw fail("expected ':'") }
             position += 1
             let value = try parseValue()
             pairs.append((key, value))
@@ -386,10 +386,10 @@ private struct JSONParser {
                 if lenient { return .object(pairs) }
                 throw fail("unterminated object")
             }
-            if scalars[position] == "," {
+            if scalars[position] == ",".scalar {
                 position += 1
                 afterComma = true
-            } else if scalars[position] != "}" {
+            } else if scalars[position] != "}".scalar {
                 throw fail("expected ',' or '}'")
             }
         }
@@ -405,7 +405,7 @@ private struct JSONParser {
                 if lenient { return .array(values) }
                 throw fail("unterminated array")
             }
-            if scalars[position] == "]" {
+            if scalars[position] == "]".scalar {
                 if afterComma && !lenient { throw fail("trailing comma") }
                 position += 1
                 return .array(values)
@@ -417,10 +417,10 @@ private struct JSONParser {
                 if lenient { return .array(values) }
                 throw fail("unterminated array")
             }
-            if scalars[position] == "," {
+            if scalars[position] == ",".scalar {
                 position += 1
                 afterComma = true
-            } else if scalars[position] != "]" {
+            } else if scalars[position] != "]".scalar {
                 throw fail("expected ',' or ']'")
             }
         }
@@ -433,31 +433,31 @@ private struct JSONParser {
             let c = scalars[position]
             position += 1
             if c == quote { return String(view) }
-            if c == "\\" {
+            if c == "\\".scalar {
                 guard position < scalars.count else { break }
                 let escaped = scalars[position]
                 position += 1
                 switch escaped {
-                case "n": view.append("\n")
-                case "t": view.append("\t")
-                case "r": view.append("\r")
-                case "b": view.append("\u{08}")
-                case "f": view.append("\u{0C}")
-                case "u":
+                case "n".scalar: view.append("\n".scalar)
+                case "t".scalar: view.append("\t".scalar)
+                case "r".scalar: view.append("\r".scalar)
+                case "b".scalar: view.append("\u{08}".scalar)
+                case "f".scalar: view.append("\u{0C}".scalar)
+                case "u".scalar:
                     guard position + 4 <= scalars.count,
                           var code = UInt32(String(String.UnicodeScalarView(scalars[position..<(position + 4)])), radix: 16) else {
                         throw fail("bad \\u escape")
                     }
                     position += 4
                     // サロゲートペア
-                    if (0xD800...0xDBFF).contains(code), position + 6 <= scalars.count, scalars[position] == "\\",
-                       scalars[position + 1] == "u",
+                    if (0xD800...0xDBFF).contains(code), position + 6 <= scalars.count, scalars[position] == "\\".scalar,
+                       scalars[position + 1] == "u".scalar,
                        let low = UInt32(String(String.UnicodeScalarView(scalars[(position + 2)..<(position + 6)])), radix: 16),
                        (0xDC00...0xDFFF).contains(low) {
                         code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
                         position += 6
                     }
-                    view.append(Unicode.Scalar(code) ?? "\u{FFFD}")
+                    view.append(Unicode.Scalar(code) ?? "\u{FFFD}".scalar)
                 default: view.append(escaped)
                 }
             } else {
@@ -470,13 +470,13 @@ private struct JSONParser {
 
     mutating func parseNumber() throws -> JSONValue {
         let start = position
-        if scalars[position] == "-" { position += 1 }
+        if scalars[position] == "-".scalar { position += 1 }
         var isDouble = false
         while position < scalars.count {
             let c = scalars[position]
-            if ("0"..."9").contains(c) {
+            if ("0".scalar..."9".scalar).contains(c) {
                 position += 1
-            } else if c == "." || c == "e" || c == "E" || ((c == "+" || c == "-") && (scalars[position - 1] == "e" || scalars[position - 1] == "E")) {
+            } else if c == ".".scalar || c == "e".scalar || c == "E".scalar || ((c == "+".scalar || c == "-".scalar) && (scalars[position - 1] == "e".scalar || scalars[position - 1] == "E".scalar)) {
                 isDouble = true
                 position += 1
             } else {

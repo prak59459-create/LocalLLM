@@ -52,7 +52,7 @@ private struct PreviewToolbar: View {
             } label: {
                 Label(L("再読み込み", "Reload"), systemImage: "arrow.clockwise")
             }
-            .keyboardShortcut("r", modifiers: [.command, .shift])
+            .keyboardShortcut(KeyEquivalent(Character("r")), modifiers: [.command, .shift])
             Toggle(isOn: $showConsole) {
                 Label(L("コンソール", "Console"), systemImage: "terminal")
             }

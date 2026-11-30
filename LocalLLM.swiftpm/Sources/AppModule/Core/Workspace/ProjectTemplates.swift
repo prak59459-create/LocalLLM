@@ -29,7 +29,7 @@ enum ProjectTemplates {
     /// フォルダ名に使える名前（使えない文字は _ に）
     static func folderName(for name: String, template: ProjectTemplate) -> String {
         let forbidden = CharacterSet(charactersIn: "/\\:?%*|\"<>")
-        var cleaned = String(name.unicodeScalars.map { forbidden.contains($0) ? "_" : Character($0) })
+        var cleaned = String(name.unicodeScalars.map { forbidden.contains($0) ? Character("_") : Character($0) })
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if cleaned.isEmpty { cleaned = "Project" }
         if !template.folderSuffix.isEmpty && !cleaned.hasSuffix(template.folderSuffix) { cleaned += template.folderSuffix }

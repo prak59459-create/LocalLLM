@@ -23,7 +23,7 @@ enum Gemma4ToolSyntax {
         guard !name.isEmpty, knownTools.contains(name) else { return nil }
         reader.skipSpaces()
         var arguments = JSONValue.object([])
-        if reader.peek == "{" { arguments = reader.readValue() }
+        if reader.peek == Character("{") { arguments = reader.readValue() }
         if case .object = arguments {} else { arguments = .object([("input", arguments)]) }
         return ToolCall(name: name, arguments: arguments)
     }
@@ -73,9 +73,9 @@ enum Gemma4ToolSyntax {
             guard let character = peek else { return .null }
             if consume(Gemma4ToolSyntax.quote) { return .string(readUntilQuote()) }
             switch character {
-            case "{": return readObject()
-            case "[": return readArray()
-            case "\"", "'":
+            case Character("{"): return readObject()
+            case Character("["): return readArray()
+            case Character("\""), Character("'"):
                 index += 1
                 return .string(readQuoted(character))
             default:
@@ -100,11 +100,11 @@ enum Gemma4ToolSyntax {
             while let character = peek {
                 index += 1
                 if character == mark { return text }
-                if character == "\\", let next = peek {
+                if character == Character("\\"), let next = peek {
                     index += 1
                     switch next {
-                    case "n": text.append("\n")
-                    case "t": text.append("\t")
+                    case Character("n"): text.append("\n")
+                    case Character("t"): text.append("\t")
                     default: text.append(next)
                     }
                     continue
@@ -117,7 +117,7 @@ enum Gemma4ToolSyntax {
         /// 区切り（, } ]。キーなら : も）までの、引用符の無い値
         mutating func readBare(stopsAtColon: Bool) -> String {
             var text = ""
-            while let character = peek, !",}]".contains(character), !(stopsAtColon && character == ":"),
+            while let character = peek, !",}]".contains(character), !(stopsAtColon && character == Character(":")),
                   !starts(with: Gemma4ToolSyntax.close) {
                 text.append(character)
                 index += 1
@@ -140,7 +140,7 @@ enum Gemma4ToolSyntax {
         mutating func readKey() -> String {
             skipSpaces()
             if consume(Gemma4ToolSyntax.quote) { return readUntilQuote() }
-            if let character = peek, character == "\"" || character == "'" {
+            if let character = peek, character == Character("\"") || character == Character("'") {
                 index += 1
                 return readQuoted(character)
             }
@@ -153,8 +153,8 @@ enum Gemma4ToolSyntax {
             while true {
                 skipSpaces()
                 guard let character = peek else { break }
-                if character == "}" { index += 1; break }
-                if character == "," { index += 1; continue }
+                if character == Character("}") { index += 1; break }
+                if character == Character(",") { index += 1; continue }
                 let start = index
                 let key = readKey()
                 skipSpaces()
@@ -175,8 +175,8 @@ enum Gemma4ToolSyntax {
             while true {
                 skipSpaces()
                 guard let character = peek else { break }
-                if character == "]" { index += 1; break }
-                if character == "," { index += 1; continue }
+                if character == Character("]") { index += 1; break }
+                if character == Character(",") { index += 1; continue }
                 let start = index
                 items.append(readValue())
                 if index == start { index += 1 }

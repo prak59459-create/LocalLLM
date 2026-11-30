@@ -61,7 +61,7 @@ struct InstalledModel: Codable, Identifiable, Hashable, Sendable {
     static func makeDirectoryName(repoID: String, variantPath: String) -> String {
         let raw = "\(repoID)__\(variantPath)"
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_."))
-        return String(raw.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" })
+        return String(raw.unicodeScalars.map { allowed.contains($0) ? Character($0) : Character("_") })
     }
 
     /// tokenizer.json などの付属ファイルのパス（名前で探す。複数あれば階層の浅いもの）

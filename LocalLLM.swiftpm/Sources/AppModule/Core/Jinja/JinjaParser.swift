@@ -76,12 +76,12 @@ struct JinjaLexer {
         var view = String.UnicodeScalarView()
         var previousCR = false
         for scalar in source.unicodeScalars {
-            if scalar == "\r" {
-                view.append("\n")
+            if scalar == "\r".scalar {
+                view.append("\n".scalar)
                 previousCR = true
                 continue
             }
-            if scalar == "\n" && previousCR {
+            if scalar == "\n".scalar && previousCR {
                 previousCR = false
                 continue
             }
@@ -89,7 +89,7 @@ struct JinjaLexer {
             view.append(scalar)
         }
         // keep_trailing_newline=False（Jinja の既定）: 最後の改行を 1 つ取り除く
-        if view.last == "\n" { view.removeLast() }
+        if view.last == "\n".scalar { view.removeLast() }
         scalars = Array(view)
         self.trimBlocks = trimBlocks
         self.lstripBlocks = lstripBlocks
@@ -104,24 +104,24 @@ struct JinjaLexer {
         while position < scalars.count {
             // 次のタグの開始を探す
             var tagStart = position
-            var kind: Character = " "
+            var kind: Character = Character(" ")
             while tagStart + 1 < scalars.count {
-                if scalars[tagStart] == "{" {
+                if scalars[tagStart] == "{".scalar {
                     let next = scalars[tagStart + 1]
-                    if next == "{" || next == "%" || next == "#" {
+                    if next == "{".scalar || next == "%".scalar || next == "#".scalar {
                         kind = Character(next)
                         break
                     }
                 }
                 tagStart += 1
             }
-            let hasTag = kind != " "
+            let hasTag = kind != Character(" ")
             var text = string(position..<(hasTag ? tagStart : scalars.count))
             if stripNextLeading {
                 text = String(text.unicodeScalars.drop { $0.properties.isWhitespace })
                 stripNextLeading = false
             } else if trimNextNewline {
-                if text.unicodeScalars.first == "\n" { text = String(text.unicodeScalars.dropFirst()) }
+                if text.unicodeScalars.first == "\n".scalar { text = String(text.unicodeScalars.dropFirst()) }
                 trimNextNewline = false
             }
             guard hasTag else {
@@ -132,14 +132,14 @@ struct JinjaLexer {
             // 開きタグの直後の - / +
             var cursor = tagStart + 2
             var leftModifier: Unicode.Scalar?
-            if cursor < scalars.count, scalars[cursor] == "-" || scalars[cursor] == "+" {
+            if cursor < scalars.count, scalars[cursor] == "-".scalar || scalars[cursor] == "+".scalar {
                 leftModifier = scalars[cursor]
                 cursor += 1
             }
             // タグの前の空白の扱い
-            if leftModifier == "-" {
+            if leftModifier == "-".scalar {
                 text = trimTrailingWhitespace(text)
-            } else if leftModifier != "+" && lstripBlocks && kind != "{" {
+            } else if leftModifier != "+".scalar && lstripBlocks && kind != Character("{") {
                 text = lstripBeforeBlock(text, lineStarting: lineStarting)
             }
             if !text.isEmpty { segments.append(.text(text)) }
@@ -148,23 +148,23 @@ struct JinjaLexer {
 
             // タグの中身
             switch kind {
-            case "#":
+            case Character("#"):
                 // コメント: #} を探す
                 guard let end = find("#}", from: cursor) else {
                     throw JinjaError.syntax("unclosed comment (line \(tagLine))")
                 }
-                let rightModifier: Unicode.Scalar? = end > cursor && (scalars[end - 1] == "-" || scalars[end - 1] == "+") ? scalars[end - 1] : nil
+                let rightModifier: Unicode.Scalar? = end > cursor && (scalars[end - 1] == "-".scalar || scalars[end - 1] == "+".scalar) ? scalars[end - 1] : nil
                 countLines(tagStart..<(end + 2))
                 position = end + 2
                 applyRight(rightModifier, isBlock: true, strip: &stripNextLeading, trim: &trimNextNewline)
             default:
-                let closing: [Unicode.Scalar] = kind == "{" ? ["}", "}"] : ["%", "}"]
+                let closing: [Unicode.Scalar] = kind == Character("{") ? ["}".scalar, "}".scalar] : ["%".scalar, "}".scalar]
                 var tokens: [JinjaToken] = []
                 let rightModifier = try readTokens(from: cursor, closing: closing, into: &tokens, line: tagLine)
                 countLines(tagStart..<position)
-                if kind == "{" {
+                if kind == Character("{") {
                     segments.append(.variable(tokens, line: tagLine))
-                    if rightModifier == "-" { stripNextLeading = true }
+                    if rightModifier == "-".scalar { stripNextLeading = true }
                 } else {
                     // raw ブロックはそのまま
                     if tokens == [.name("raw")] {
@@ -178,8 +178,8 @@ struct JinjaLexer {
                 }
             }
             // 直前に読んだ部分が改行で終わったか（lstrip_blocks の判定用）
-            lineStarting = trimNextNewline && position < scalars.count && scalars[position] == "\n"
-            if trimNextNewline && position < scalars.count && scalars[position] == "\n" {
+            lineStarting = trimNextNewline && position < scalars.count && scalars[position] == "\n".scalar
+            if trimNextNewline && position < scalars.count && scalars[position] == "\n".scalar {
                 // trim_blocks で消す改行はタグの一部とみなす
                 position += 1
                 line += 1
@@ -193,9 +193,9 @@ struct JinjaLexer {
     }
 
     private mutating func applyRight(_ modifier: Unicode.Scalar?, isBlock: Bool, strip: inout Bool, trim: inout Bool) {
-        if modifier == "-" {
+        if modifier == "-".scalar {
             strip = true
-        } else if modifier != "+" && trimBlocks && isBlock {
+        } else if modifier != "+".scalar && trimBlocks && isBlock {
             trim = true
         }
     }
@@ -204,7 +204,7 @@ struct JinjaLexer {
     private func lstripBeforeBlock(_ text: String, lineStarting: Bool) -> String {
         let chars = Array(text.unicodeScalars)
         var lineStart = 0
-        if let lastNewline = chars.lastIndex(of: "\n") {
+        if let lastNewline = chars.lastIndex(of: "\n".scalar) {
             lineStart = lastNewline + 1
         } else if !lineStarting {
             return text
@@ -231,7 +231,7 @@ struct JinjaLexer {
     }
 
     private mutating func countLines(_ range: Range<Int>) {
-        for index in range where index < scalars.count && scalars[index] == "\n" { line += 1 }
+        for index in range where index < scalars.count && scalars[index] == "\n".scalar { line += 1 }
     }
 
     private func find(_ needle: String, from start: Int) -> Int? {
@@ -248,14 +248,14 @@ struct JinjaLexer {
     private mutating func readRaw() throws -> String {
         var index = position
         while index + 1 < scalars.count {
-            if scalars[index] == "{" && scalars[index + 1] == "%" {
+            if scalars[index] == "{".scalar && scalars[index + 1] == "%".scalar {
                 var cursor = index + 2
-                if cursor < scalars.count, scalars[cursor] == "-" || scalars[cursor] == "+" { cursor += 1 }
+                if cursor < scalars.count, scalars[cursor] == "-".scalar || scalars[cursor] == "+".scalar { cursor += 1 }
                 while cursor < scalars.count && scalars[cursor].properties.isWhitespace { cursor += 1 }
                 let word = Array("endraw".unicodeScalars)
                 if cursor + word.count <= scalars.count && Array(scalars[cursor..<(cursor + word.count)]) == word {
                     var text = string(position..<index)
-                    if scalars[index + 2] == "-" { text = trimTrailingWhitespace(text) }
+                    if scalars[index + 2] == "-".scalar { text = trimTrailingWhitespace(text) }
                     guard let close = find("%}", from: cursor) else { throw JinjaError.syntax("unclosed raw block") }
                     position = close + 2
                     return text
@@ -285,14 +285,14 @@ struct JinjaLexer {
                 position = index + 2
                 return nil
             }
-            if (scalar == "-" || scalar == "+") && atClosing(index + 1) {
+            if (scalar == "-".scalar || scalar == "+".scalar) && atClosing(index + 1) {
                 position = index + 3
                 return scalar
             }
-            if scalar == "(" || scalar == "[" || scalar == "{" { depth += 1 }
-            if (scalar == ")" || scalar == "]" || scalar == "}") && depth > 0 { depth -= 1 }
+            if scalar == "(".scalar || scalar == "[".scalar || scalar == "{".scalar { depth += 1 }
+            if (scalar == ")".scalar || scalar == "]".scalar || scalar == "}".scalar) && depth > 0 { depth -= 1 }
             // 文字列
-            if scalar == "\"" || scalar == "'" {
+            if scalar == "\"".scalar || scalar == "'".scalar {
                 var value = String.UnicodeScalarView()
                 var cursor = index + 1
                 var closed = false
@@ -302,18 +302,18 @@ struct JinjaLexer {
                         closed = true
                         break
                     }
-                    if c == "\\" && cursor + 1 < scalars.count {
+                    if c == "\\".scalar && cursor + 1 < scalars.count {
                         let escaped = scalars[cursor + 1]
                         switch escaped {
-                        case "n": value.append("\n")
-                        case "t": value.append("\t")
-                        case "r": value.append("\r")
-                        case "\\": value.append("\\")
-                        case "'": value.append("'")
-                        case "\"": value.append("\"")
-                        case "0": value.append("\0")
+                        case "n".scalar: value.append("\n".scalar)
+                        case "t".scalar: value.append("\t".scalar)
+                        case "r".scalar: value.append("\r".scalar)
+                        case "\\".scalar: value.append("\\".scalar)
+                        case "'".scalar: value.append("'".scalar)
+                        case "\"".scalar: value.append("\"".scalar)
+                        case "0".scalar: value.append("\0".scalar)
                         default:
-                            value.append("\\")
+                            value.append("\\".scalar)
                             value.append(escaped)
                         }
                         cursor += 2
@@ -334,14 +334,14 @@ struct JinjaLexer {
                 var isFloat = false
                 while cursor < scalars.count {
                     let c = scalars[cursor]
-                    if c.isASCII && c.properties.numericType != nil || c == "_" {
-                        if c != "_" { text.unicodeScalars.append(c) }
-                    } else if c == "." && !isFloat && cursor + 1 < scalars.count && scalars[cursor + 1].isASCII
+                    if c.isASCII && c.properties.numericType != nil || c == "_".scalar {
+                        if c != "_".scalar { text.unicodeScalars.append(c) }
+                    } else if c == ".".scalar && !isFloat && cursor + 1 < scalars.count && scalars[cursor + 1].isASCII
                                 && scalars[cursor + 1].properties.numericType != nil {
                         isFloat = true
                         text.unicodeScalars.append(c)
-                    } else if (c == "e" || c == "E") && cursor + 1 < scalars.count
-                                && (scalars[cursor + 1].properties.numericType != nil || scalars[cursor + 1] == "-" || scalars[cursor + 1] == "+") {
+                    } else if (c == "e".scalar || c == "E".scalar) && cursor + 1 < scalars.count
+                                && (scalars[cursor + 1].properties.numericType != nil || scalars[cursor + 1] == "-".scalar || scalars[cursor + 1] == "+".scalar) {
                         isFloat = true
                         text.unicodeScalars.append(c)
                         cursor += 1
@@ -360,12 +360,12 @@ struct JinjaLexer {
                 continue
             }
             // 名前
-            if scalar.properties.isAlphabetic || scalar == "_" {
+            if scalar.properties.isAlphabetic || scalar == "_".scalar {
                 var cursor = index
                 var text = ""
                 while cursor < scalars.count {
                     let c = scalars[cursor]
-                    guard c.properties.isAlphabetic || c == "_" || (c.isASCII && c.properties.numericType != nil) else { break }
+                    guard c.properties.isAlphabetic || c == "_".scalar || (c.isASCII && c.properties.numericType != nil) else { break }
                     text.unicodeScalars.append(c)
                     cursor += 1
                 }

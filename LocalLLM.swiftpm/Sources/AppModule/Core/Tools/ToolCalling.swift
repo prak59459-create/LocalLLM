@@ -139,7 +139,7 @@ enum ToolCallParser {
         // 2. <function=名前>{…}</function>
         while let open = content.range(of: "<function=") {
             let after = content[open.upperBound...]
-            guard let nameEnd = after.firstIndex(of: ">") else { break }
+            guard let nameEnd = after.firstIndex(of: Character(">")) else { break }
             let name = String(after[..<nameEnd])
             let body = after[after.index(after: nameEnd)...]
             let close = body.range(of: "</function>")
@@ -159,7 +159,7 @@ enum ToolCallParser {
         }
         if trimmed.hasPrefix("```") {
             // ```json … ```
-            var inner = trimmed.drop { $0 != "\n" }
+            var inner = trimmed.drop { $0 != Character("\n") }
             if let end = inner.range(of: "```", options: .backwards) { inner = inner[..<end.lowerBound] }
             let found = interpret(String(inner), knownTools: knownTools)
             if !found.isEmpty { return Result(content: "", calls: found) }

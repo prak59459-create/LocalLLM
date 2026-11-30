@@ -267,7 +267,7 @@ struct WorkspaceFileSystem: Sendable {
     static func fuzzyReplace(in text: String, old: String, new: String) -> String? {
         func clean(_ line: String) -> String {
             var scalars = Array(line.unicodeScalars)
-            while let last = scalars.last, last == " " || last == "\t" || last == "\r" { scalars.removeLast() }
+            while let last = scalars.last, last == " ".scalar || last == "\t".scalar || last == "\r".scalar { scalars.removeLast() }
             return String(String.UnicodeScalarView(scalars))
         }
         let lines = TextLines.split(text)
@@ -371,7 +371,7 @@ struct WorkspaceFileSystem: Sendable {
 /// 行末の "\r" は残る（書き戻すときに元の改行コードを保つため）。
 enum TextLines {
     static func split(_ text: String) -> [String] {
-        text.unicodeScalars.split(separator: "\n", omittingEmptySubsequences: false)
+        text.unicodeScalars.split(separator: "\n".scalar, omittingEmptySubsequences: false)
             .map { String(String.UnicodeScalarView($0)) }
     }
 }
@@ -384,10 +384,10 @@ enum Glob {
         var pi = 0, ti = 0
         var star = -1, mark = 0
         while ti < t.count {
-            if pi < p.count && (p[pi] == "?" || p[pi] == t[ti]) {
+            if pi < p.count && (p[pi] == Character("?") || p[pi] == t[ti]) {
                 pi += 1
                 ti += 1
-            } else if pi < p.count && p[pi] == "*" {
+            } else if pi < p.count && p[pi] == Character("*") {
                 star = pi
                 mark = ti
                 pi += 1
@@ -399,7 +399,7 @@ enum Glob {
                 return false
             }
         }
-        while pi < p.count && p[pi] == "*" { pi += 1 }
+        while pi < p.count && p[pi] == Character("*") { pi += 1 }
         return pi == p.count
     }
 }

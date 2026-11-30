@@ -56,7 +56,7 @@ final class TokBPEModel {
             let right: String
             if let text = entry as? String {
                 // "a b" 形式（最初の空白で分ける）
-                guard let space = text.unicodeScalars.firstIndex(of: " ") else { continue }
+                guard let space = text.unicodeScalars.firstIndex(of: " ".scalar) else { continue }
                 left = String(text.unicodeScalars[..<space])
                 right = String(text.unicodeScalars[text.unicodeScalars.index(after: space)...])
             } else if let pair = entry as? [Any], pair.count == 2, let a = pair[0] as? String, let b = pair[1] as? String {

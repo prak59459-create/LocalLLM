@@ -165,6 +165,17 @@ jobs:
           fi
           exit $status
 
+      # Swift Playgrounds は、エディタで開いたファイルの関数の中の文字列リテラルを __designTimeString に置き換えて
+      # コンパイルし直す（プレビュー用）。1 文字（Character・Unicode.Scalar）やキー（KeyEquivalent）として使うリテラルは
+      # そこでエラーになる（Xcode の普通のビルドでは出ない）ので、同じ置き換えを再現して確かめる
+      - name: Check literals for the Swift Playgrounds preview
+        if: always()
+        run: |
+          SDK=$(xcrun --sdk iphonesimulator --show-sdk-path)
+          python3 Tools/ci/check_preview_literals.py "$RUNNER_TEMP/preview-literals" -- \
+            -sdk "$SDK" -target arm64-apple-ios18.0-simulator -swift-version 5 -parse-as-library \
+            -module-name AppModule -enable-upcoming-feature MemberImportVisibility $(cat sources.txt)
+
       - name: Build the Swift Playgrounds app package with xcodebuild (newest Xcode)
         working-directory: LocalLLM.swiftpm
         run: |

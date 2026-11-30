@@ -288,7 +288,7 @@ enum TokenizerSynthesizer {
             throw TokenizerError.invalidFormat(L("vocab.json が読めません", "Cannot read vocab.json"))
         }
         var mergeList: [String] = []
-        for line in merges.split(whereSeparator: { $0 == "\n" || $0 == "\r\n" }) {
+        for line in merges.split(whereSeparator: { $0 == Character("\n") || $0 == Character("\r\n") }) {
             let text = line.trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
             if text.isEmpty || text.hasPrefix("#version") { continue }
             mergeList.append(text)
@@ -394,9 +394,9 @@ enum TokenizerSynthesizer {
             characters.append(256 + extra)
             extra += 1
         }
-        var table = [Unicode.Scalar](repeating: " ", count: 256)
+        var table = [Unicode.Scalar](repeating: " ".scalar, count: 256)
         for (byte, character) in zip(bytes, characters) {
-            table[byte] = Unicode.Scalar(UInt32(character)) ?? " "
+            table[byte] = Unicode.Scalar(UInt32(character)) ?? " ".scalar
         }
         return table
     }()

@@ -97,7 +97,7 @@ struct CharVocabulary: Codable, Hashable, Sendable {
             if id > 0 && id <= symbols.count, let scalar = Unicode.Scalar(symbols[id - 1]) {
                 view.append(scalar)
             } else {
-                view.append("\u{FFFD}")
+                view.append("\u{FFFD}".scalar)
             }
         }
         return String(view)

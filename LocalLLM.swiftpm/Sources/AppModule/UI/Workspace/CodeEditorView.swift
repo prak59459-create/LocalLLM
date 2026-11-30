@@ -105,7 +105,7 @@ private struct EditorStatusBar: View {
             Text(CodeLanguage.from(path: path).rawValue)
             if session.isDirty(path) {
                 Button(L("保存", "Save")) { session.save(path) }
-                    .keyboardShortcut("s", modifiers: .command)
+                    .keyboardShortcut(KeyEquivalent(Character("s")), modifiers: .command)
             } else {
                 Label(L("保存済み", "Saved"), systemImage: "checkmark")
             }
@@ -116,7 +116,7 @@ private struct EditorStatusBar: View {
                 } label: {
                     Label(L("実行", "Run"), systemImage: "play.fill")
                 }
-                .keyboardShortcut("r", modifiers: .command)
+                .keyboardShortcut(KeyEquivalent(Character("r")), modifiers: .command)
             }
         }
         .font(.caption)
@@ -211,7 +211,7 @@ struct CodeEditorView: UIViewRepresentable {
             let content = textView.text as NSString
             let lineRange = content.lineRange(for: NSRange(location: range.location, length: 0))
             let line = content.substring(with: NSRange(location: lineRange.location, length: range.location - lineRange.location))
-            var indent = String(line.prefix { $0 == " " || $0 == "\t" })
+            var indent = String(line.prefix { $0 == Character(" ") || $0 == Character("\t") })
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.hasSuffix("{") || trimmed.hasSuffix("[") || trimmed.hasSuffix("(") || trimmed.hasSuffix(":") {
                 indent += "    "
